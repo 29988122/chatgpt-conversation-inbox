@@ -63,6 +63,8 @@ http.createServer(async(req,res)=>{
    let body='';req.setEncoding('utf8')
    for await(let chunk of req){body+=chunk;if(body.length>200000)return end(413)}
    const input=JSON.parse(body)
+   if(['rename','project','reply','pin','unpin'].includes(input.action)&&(!input.basis||!input.requestId))
+    throw Error('缺少操作識別或對話版本，請重整')
    let seq=act(input);return end(200,JSON.stringify({seq}))
   }
   end(404)

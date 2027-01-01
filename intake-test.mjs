@@ -1,26 +1,76 @@
-import fs from 'node:fs'
 import assert from 'node:assert/strict'
-const intake=eval(fs.readFileSync('intake.js','utf8'))
-const id='00000000-0000-0000-0000-000000000000'
-let times=0,delays=[],saved
-const call=async(k,p)=>{
- assert.equal(k,'read_thread');assert.equal(p.threadId,id)
- if(times++===0)throw Error('rate limited 429, retry-after: 325')
- return {thread:{id,kind:'chatgpt'},page:{nextCursor:p.cursor?null:'next'},turns:[{startedAt:p.cursor?1798600000:1798700000,items:[{type:'userMessage',content:[{text:'問題'}]},{type:'agentMessage',text:'回答'}]}]}
-}
-const shell=async cmd=>cmd==='node candidates.mjs window'?JSON.stringify({start:1767225600,end:1798650000}):cmd==='node candidates.mjs list'&&!saved?id:''
-const save=async(f,d)=>{assert.equal(f,'turns/'+id+'.json');saved=d}
-assert.equal(await intake({call,shell,save,sleep:async ms=>delays.push(ms)}),1)
-assert.equal(delays[0],325000)
-assert.equal(times,3)
-assert.equal(saved.time,1798600000)
-assert.equal(saved.q,'問題');assert.equal(saved.a,'回答')
-console.log('PASS rate limit, delayed retry, cutoff traversal, persisted turn')
-let blocked=false
-await assert.rejects(intake({batch:true,call:async()=>{throw Error('Too many requests')},shell:async cmd=>{
- if(cmd.startsWith('echo ')&&cmd.includes('/backoff'))blocked=true
- return cmd==='node candidates.mjs list'?id:shell(cmd)
-},sleep:async()=>{throw Error('unexpected retry')}}),/cooldown saved/)
-assert(blocked)
-assert.equal(await intake({batch:true,shell:async()=>String(Date.now()+30000)}),'cooldown')
-console.log('PASS native throttle stops batch and prevents early restart')
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {execSync} from 'node:child_process'
+import {randomUUID} from 'node:crypto'
+const root=process.env.INBOX_HOME=fs.mkdtempSync(path.join(os.tmpdir(),'inbox-index-'))
+try{
+ const file=f=>path.join(root,f)
+ const {read,start,end}=await import('./candidates.mjs')
+ const run=eval(fs.readFileSync('runner.js','utf8'))
+ const id=randomUUID(),calls=[]
+ let mode='throttle'
+ const wrap=structuredContent=>({structuredContent})
+ const tools={
+  exec_command:async({cmd})=>({exit_code:0,output:execSync(cmd,{encoding:'utf8'})}),
+  mcp__codex_app__list_threads:async a=>{
+   calls.push(a)
+   if(mode==='throttle')throw Object.assign(Error('rate limit'),{status:429,headers:{'retry-after':3700}})
+   if(!a.mode)return wrap({sections:[{sectionId:'pinned',itemKeys:[]},{sectionId:'a',name:'已看完',itemKeys:[]},{sectionId:'b',name:'已看完2',itemKeys:[]}]})
+   const t={id:a.cursor?randomUUID():id,kind:'chatgpt',updatedAt:a.cursor?start-1:end-10}
+   if(mode==='bad'&&a.cursor)t.kind='codex'
+   return wrap({threads:[t],nextCursor:'older'+calls.length})
+  },
+  mcp__codex_app__list_projects:async()=>wrap({projects:[]}),
+  mcp__codex_app__read_thread:async a=>{
+   calls.push(a)
+   if(mode==='read-throttle')throw Object.assign(Error('limit'),{status:429,retryAfter:4800})
+   assert.equal(a.threadId,id)
+   const turn={id:'turn',startedAt:a.cursor?end-10:end+10,items:[
+    {type:'userMessage',content:[{text:'問題'}]},{type:'agentMessage',text:'429 是這篇的內容'}]}
+   return wrap({thread:{id,kind:'chatgpt'},page:{nextCursor:a.cursor?null:'next'},turns:[turn]})
+  }
+ }
+ const index=()=>run(tools,'index',{max:0,sleep:async()=>{}})
+ const resume=()=>run(tools,'resume',{max:1,sleep:async()=>{}})
+ const startTime=Date.now()
+ assert.equal((await index()).status,'cooldown')
+ assert(Number(fs.readFileSync(file('backoff')))>=startTime+3700000)
+ assert.equal((await index()).status,'cooldown')
+ assert.equal(calls.length,1)
+ assert(!fs.existsSync(file('source.json')))
+ assert(!fs.existsSync(file('intake.lock')))
+ fs.rmSync(file('backoff'))
+ mode='bad'
+ await assert.rejects(index(),/來源/)
+ assert(!fs.existsSync(file('source.json')))
+ assert(!fs.existsSync(file('intake.lock')))
+ mode='ok'
+ const result=await index()
+ assert.deepEqual(result,{status:'indexed',pages:2})
+ assert.equal((await index()).status,'exists')
+ assert.equal(read('pages/0.json').threads[0].id,id)
+ assert(!fs.existsSync(file('pages/2.json')))
+ assert(!fs.existsSync(file('turns/'+id+'.json')))
+ console.log('PASS first index stops on 429 or bad source, publishes only complete history metadata, refuses replacement')
+ mode='read-throttle'
+ const throttle=await resume()
+ assert.equal(throttle.status,'rate_limit')
+ assert(throttle.until>=Date.now()+4700000)
+ const n=calls.length
+ assert.equal((await resume()).status,'cooldown')
+ assert.equal(calls.length,n)
+ fs.rmSync(file('backoff'))
+ mode='ok'
+ const resumed=await resume()
+ assert.equal(resumed.added,1)
+ assert.equal(resumed.requests,2)
+ const d=read('turns/'+id+'.json')
+ assert.equal(d.time,end-10)
+ assert.equal(d.q,'問題')
+ assert.equal(d.a,'429 是這篇的內容')
+ assert.equal((await resume()).status,'complete')
+ assert.equal(calls.length,n+2)
+ console.log('PASS shared resume cooldown, cross-cutoff traversal, no retry or reread of a completed turn')
+}finally{fs.rmSync(root,{recursive:true,force:true})}

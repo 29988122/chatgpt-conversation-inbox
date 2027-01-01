@@ -26,15 +26,19 @@ async (tools,{max=10,latest=false,interval=latest?60000:12000,sleep=ms=>new Prom
   let result
   try{
    result=await tools.mcp__codex_app__read_thread({threadId:id,cursor,turnLimit:1,includeOutputs:false,maxOutputCharsPerItem:20000})
-  }catch(e){result={isError:true,content:[{text:String(e.message)}]}}
+  }catch(e){
+   result={isError:true,error:{message:String(e?.message),status:e?.status,code:e?.code,
+    retryAfter:e?.retryAfter??e?.headers?.get?.('retry-after'),headers:e?.headers}}
+  }
+  if(!result)return {stop:'unavailable'}
   let d=result.structuredContent??result.content?.[0]?.text
   if(typeof d==='string'){try{d=JSON.parse(d)}catch{}}
-  if(result.isError||d?.error||!d?.thread){
-   const msg=JSON.stringify([d,result._meta])
+  if(result.isError||result.error||d?.error||d?.success===false||d?.ok===false||!d?.thread){
+   const msg=JSON.stringify([d,result.error,result.status,result._meta,result.content])
    if(/too many requests|rate.?limit|\b429\b/i.test(msg)){
     const sec=Number(msg.match(/retry[-_ ]?after(?:[-_ ]?seconds)?\D{0,8}(\d+)/i)?.[1]||0)
     const httpDate=Date.parse(msg.match(/retry[-_ ]?after.{0,8}?([A-Za-z]{3}, [^"]{18,30}GMT)/i)?.[1]||'')||0
-    await cli('cooldown '+b.key+' '+Math.max(httpDate,Math.ceil(now()+sec*1000)))
+    await cli('cooldown '+b.key+' '+Math.max(httpDate,Math.ceil(now()+(Number.isSafeInteger(sec*1000)?sec:0)*1000)))
     return {stop:'rate_limit'}
    }
    return {stop:/unauthorized|sign in|forbidden|\b40[13]\b/i.test(msg)?'auth':'unavailable'}

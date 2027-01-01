@@ -15,6 +15,7 @@ function glyph(name){
 }
 const labels={inbox:'待整理',queue:'待同步',done:'已處理'}
 const verbs={chrome:'Chrome 開啟',done:'看完',pin:'釘選',unpin:'取消釘選',project:'移至專案',unproject:'移出專案',reply:'回覆',rename:'重新命名',open:'Codex 開啟',expand:'補取長文',check:'檢查回答'}
+const statusText={queued:'排隊中',running:'執行中',unknown:'結果未確認',error:'未送出',resolved:'不需重複操作',ok:'已確認',cancelled:'已撤回',local:'本機'}
 const fields=['order','search','size']
 let data,tab='inbox',slots=[],offset=0,focus=0,list=[],limit=9,selection=null,rev='',busy=false,timer,saveTimer
 const date=t=>new Date((t+28800)*1000).toISOString().slice(0,16).replace('T',' ')
@@ -24,12 +25,30 @@ function toast(msg){let el=$('#toast');(dlg.open?dlg:document.body).append(el);e
 function modal(title){$('.heading strong').textContent=title;body.replaceChildren();if(!dlg.open)dlg.showModal();dlg.scrollTop=0}
 $('#close').onclick=()=>dlg.close()
 async function request(url,payload){
- const r=await fetch(url,{method:payload?'POST':'GET',headers:{'X-Inbox':token,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined})
+ const r=await fetch(url,{signal:AbortSignal.timeout(15000),method:payload?'POST':'GET',headers:{'X-Inbox':token,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined})
  if(r.status===204)return
  if(r.status===403)throw Error('閱讀器已重新啟動，請重整頁面')
  const v=await r.json();if(!r.ok)throw Error(v.error);return v
 }
-const post=(action,id,value,undo)=>request('/action',{action,id,value,undo})
+// A lost HTTP acknowledgement must not create a second native effect.
+const submitting=new Map()
+async function post(action,id,value,undo,basis){
+ const input={action,id,value,undo,basis}
+ if(data?.local||['prefs','pause','draft','cancel'].includes(action))return request('/action',input)
+ if(submitting.has(id))throw Error('這篇正在提交，請稍候')
+ const requestId=crypto.randomUUID()
+ submitting.set(id,requestId)
+ try{
+  try{return await request('/action',{...input,requestId})}
+  catch(e){
+   if(!(e instanceof TypeError)&&!['SyntaxError','TimeoutError'].includes(e.name))throw e
+   // This retries the loopback insert only. SQLite checks the same request ID
+   // even if the original operation has already been confirmed.
+   try{return await request('/action',{...input,requestId})}
+   catch{throw Error('無法確認操作是否已排入。請先查看待同步和最近操作，勿重送')}
+  }
+ }finally{submitting.delete(id)}
+}
 function remember(){
  clearTimeout(saveTimer)
  saveTimer=setTimeout(()=>post('prefs',null,{tab,offset,...Object.fromEntries(fields.map(k=>[k,$('#'+k).value]))}).catch(e=>toast(e.message)),220)
@@ -259,11 +278,12 @@ function card(c,i){
  title.title=c.title;title.onclick=()=>detail(c)
  el.onpointerdown=()=>select(i)
  copy.onclick=()=>{if(!window.getSelection().toString())detail(c)}
+ if(c.job?.note)copy.append(node('div','第 '+c.job.seq+' 筆 · '+c.job.note,'job-note'))
  if(c.note)copy.append(node('div',c.loaded?c.note:'尚未下載內文，可直接開啟原對話。','warn'))
  if(c.question){const q=node('div',null,'question');q.append(node('b','我'),node('span',c.question));copy.append(q)}
  if(c.a)copy.append(rich(c.a))
  if(c.job){
-  tools.append(node('span',verbs[c.job.action]+' · '+({queued:'排隊中',running:'確認中',unknown:'結果不明',error:'失敗'})[c.job.status]))
+  tools.append(node('span',verbs[c.job.action]+' · '+statusText[c.job.status]))
   if(['queued','error'].includes(c.job.status))tools.append(button('撤回',()=>submit(c,'cancel',String(c.job.seq))))
  }
  actionRow(c,tools)
@@ -272,7 +292,7 @@ function card(c,i){
 }
 async function submit(c,action,value='',undo){
  try{
-  await post(action,c.id,value,undo);dlg.close();selection=null
+  await post(action,c.id,value,undo,c.basis);dlg.close();selection=null
   if(action==='cancel'||action==='undo'){
    tab='inbox';slots=[];offset=0
   }
@@ -323,9 +343,13 @@ function operate(c,k){
   input.flush=()=>saving
  }else input.value=c.title
  let send=button(reply?'送出至原對話':'儲存名稱',async()=>{
-  if(!input.value.trim())return
-  if(reply){await input.flush();await post('draft',c.id,input.value)}
-  await submit(c,k,input.value)
+  const value=input.value
+  if(!value.trim()||send.disabled)return
+  send.disabled=true;input.disabled=true
+  try{
+   if(reply){await input.flush();await post('draft',c.id,value)}
+   await submit(c,k,value)
+  }finally{input.disabled=false;send.disabled=false}
  },'primary')
  body.append(input,send)
  if(reply&&!data.online){send.disabled=true;body.append(node('p','原生同步未連線，目前只儲存草稿。','warn'))}
@@ -337,7 +361,7 @@ function projects(cards){
 }
 async function batch(cards,action,value=''){
  let n=0
- try{for(const c of cards){await post(action,c.id,value);n++}}
+ try{for(const c of cards){await post(action,c.id,value,undefined,c.basis);n++}}
  finally{selection=null;dlg.close();await refresh(true);remember();toast(data.local?'已在本機標為看完 '+n+' 篇':'已排入 '+n+' 篇，請查看待同步')}
 }
 $('#batch').onclick=()=>{
@@ -356,10 +380,10 @@ fields.forEach(k=>$('#'+k).oninput=reset)
 let resizeFrame
 window.onresize=()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(render)}
 $('#undo').onclick=async()=>{
- let j=data.history.find(j=>j.status==='queued'||(j.status==='ok'&&!j.undo&&['done','pin','unpin','project','rename'].includes(j.action)&&!data.history.some(x=>x.undo===j.seq&&x.status!=='cancelled')))
+ let j=data.history.find(j=>j.status==='queued'||(j.status==='ok'&&!j.undo&&['done','pin','unpin','project','rename'].includes(j.action)&&!data.history.some(x=>(x.undo===j.seq&&x.status!=='cancelled')||(x.id===j.id&&x.seq>j.seq&&x.status==='resolved'))))
  if(!j)return toast('沒有可復原的操作')
  const c=data.cards.find(c=>c.id===j.id)
- if(!c)return
+ if(!c)return toast('這篇已離開目前清單，請查看原對話')
  modal('復原 '+verbs[j.action]);body.append(node('p',c.title),button('確認復原',()=>j.status==='queued'?submit(c,'cancel',String(j.seq)):submit(c,'undo','',j.seq),'primary'))
 }
 function report(){
@@ -389,7 +413,7 @@ function report(){
  }
  if(waiting)body.append(button(data.paused?'解除暫停':'暫停內容取得',async()=>{await post('pause',null,!data.paused);await refresh(true);report()}))
  body.append(node('h3','最近操作'))
- for(const j of data.history.slice(0,15))body.append(node('div',verbs[j.action]+' · '+j.status+'　'+(data.cards.find(c=>c.id===j.id)?.title||'')+' '+j.note))
+ for(const j of data.history.slice(0,15))body.append(node('div','第 '+j.seq+' 筆 · '+verbs[j.action]+' · '+(statusText[j.status]||j.status)+'　'+(data.cards.find(c=>c.id===j.id)?.title||'')+(j.note?'　'+j.note:'')))
 }
 $('#report').onclick=report
 $('#help').onclick=()=>{
@@ -432,14 +456,26 @@ async function syncStatus(start=false){
   const r=await request('/sync',start?{}:undefined)
   if(r.demo){syncButton.disabled=true;syncButton.textContent='範例模式';syncButton.title='不會寫入雲端';return}
   const phases={idle:'',waiting:'等待 Codex 接手',writing:'正在寫回 Codex',fetching:'正在取得新對話',
-   done:'同步完成',partial:'部分完成，請查看盤點',expired:'Codex 未接手，請查看盤點',failed:'同步中斷，請查看盤點'}
+   done:'同步完成',partial:'部分完成，請查看盤點',expired:r.interrupted?'同步中斷，請查看盤點':'Codex 未接手，請查看盤點',failed:'同步中斷，請查看盤點'}
   const active=['waiting','writing','fetching'].includes(r.phase)
   syncButton.disabled=active
   syncButton.textContent=active?'同步中…':r.listening?'● 同步':'↻ 同步'
-  const counts='寫回 '+(r.written||0)+' · 新增 '+(r.added||0)+' · 更新 '+(r.updated||0)
-  const failed=data?.cards.filter(c=>['unknown','error'].includes(c.job?.status)).length
-  const review=failed?' · 未確認 '+failed:''
-  const desc=(r.manual&&r.phase==='waiting'&&!r.listening?'請在 Codex 接手 · 查看盤點':phases[r.phase]||'')+(['done','partial'].includes(r.phase)?' · '+counts+review:'')
+  const counts=['確認 '+(r.written||0),r.resolved&&'免重做 '+r.resolved,r.opened&&'開啟要求 '+r.opened,r.local&&'更新本機 '+r.local,
+   r.added!=null&&'新增 '+r.added,r.updated!=null&&'更新 '+r.updated,r.remaining&&'未執行 '+r.remaining].filter(Boolean).join(' · ')
+  const reason={auth:'請檢查登入與權限',paused:'已暫停',busy:'已有工作執行中',unknown:'操作結果不明，勿重送',
+   unavailable:'來源暫時無法使用',pagination:'無法確認清單分頁',expired_reply:'回覆已逾時，未送出',ambiguous:'分區不一致',
+   no_progress:'已暫停重複讀取',invalid_cooldown:'冷卻紀錄異常',cooldown:'限流暫停',rate_limit:'限流暫停'}[r.reason]
+  const until=Math.max(data?.stats.syncRetryAt||0,r.until||0)
+  const cooling=until>Date.now()
+  if(cooling&&!active)syncButton.disabled=true
+  const count=status=>data?.cards.filter(c=>c.job?.status===status).length||0
+  const errors=count('error'),unknown=count('unknown')
+  const review=(errors?' · 未送出 '+errors:'')+(unknown?' · 結果未確認 '+unknown:'')
+  const last=['done','partial'].includes(r.phase)
+  const settled=r.phase==='partial'&&r.review>0&&r.remaining===0&&r.missing===0&&['ready','ok','complete'].includes(r.reason)&&!errors&&!unknown
+  const label=settled?'未完成項目已處理':r.manual&&r.phase==='waiting'&&!r.listening?'請在 Codex 接手 · 查看盤點':phases[r.phase]||''
+  const summary=(last?'上次'+label+' · '+counts:label)+review
+  const desc=cooling?'限流等待至 '+date(until/1000)+' · '+counts:([reason,summary].filter(Boolean).join(' · '))
   syncNote.textContent=desc
   syncButton.title=r.listening?'Codex 已連線，按下即可寫回操作並取得新對話':'寫回待同步操作並取得新對話'
   syncNote.title=r.at?date(r.at/1000)+'　'+desc:''

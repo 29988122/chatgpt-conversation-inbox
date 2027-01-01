@@ -156,3 +156,4 @@ textarea{min-height:130px;resize:vertical}
  .meta em,.warn{color:#ffbe7c}
 }
 [hidden]{display:none!important}
+.job-note{background:var(--mint);color:var(--teal);padding:5px 7px;margin-bottom:6px;font-size:13px}

@@ -16,6 +16,7 @@ async ({call,shell,sleep})=>{
   const done=new Set(sections.filter(s=>s.sectionId!=='pinned').flatMap(s=>s.itemKeys))
   await sleep(2000)
   const projectList=await call('list_projects',{})
+  if(projectList.unavailableSources?.length)throw Error('projects')
   const projects=projectList.projects.filter(p=>p.projectKind==='chatgpt').map(({label,projectId})=>({label,projectId}))
   await stage('projects.json',projects)
   const ids=[],cursors=new Set()
@@ -46,7 +47,7 @@ async ({call,shell,sleep})=>{
   if(/rate.?limit|too many requests|\b429\b/i.test(e.message)){
    const sec=Number(e.message.match(/retry[-_ ]?after(?:[-_ ]?seconds)?\D{0,8}(\d+)/i)?.[1]||0)
    const hint=Date.parse(e.message.match(/retry[-_ ]?after.{0,8}?([A-Za-z]{3}, [^"]{18,30}GMT)/i)?.[1]||'')||0
-   until=Math.max(hint,Date.now()+1000*Math.max(1800,sec))
+   until=Math.max(hint,e.until||0,Date.now()+1000*Math.max(1800,Number.isSafeInteger(sec*1000)?sec:0))
    return {status:'cooldown',until}
   }
   throw Error('新增清單無法核對，已保留原清單')

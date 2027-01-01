@@ -57,6 +57,10 @@ try{
  assert.equal(first.cards.length,1200)
  assert.equal(first.stats.outside,2)
  assert.equal(first.stats.retryAt,0)
+ assert.equal(first.stats.syncRetryAt,Number(fs.readFileSync(path.join(tmp,'backoff'),'utf8')))
+ const blocked=await fetch(url+'/sync',{method:'POST',headers})
+ assert.equal(blocked.status,400)
+ assert.match((await blocked.json()).error,/限流/)
  assert.equal(first.stats.intake,'內容已取得')
  assert.equal(first.cards.filter(c=>matchesContent(c,'unanswered')).length,17)
  assert.equal(first.cards.filter(c=>matchesContent(c,'files')).length,10)
@@ -109,6 +113,16 @@ try{
  const modified=readState(await (await update(ext.rev)).json(),ext)
  assert.equal(modified.cards[0].question,'這是新問題')
  assert.equal(modified.cards[0].alternate,false)
+ assert.notEqual(modified.cards[0].basis,ext.cards[0].basis)
+ const oldIntent={id,action:'rename',value:'new',basis:ext.cards[0].basis,requestId:crypto.randomUUID()}
+ assert.match((await (await action(oldIntent)).json()).error,/內容或分類已變更/)
+ assert.equal((await action({...oldIntent,basis:undefined})).status,400)
+ const request={...oldIntent,basis:modified.cards[0].basis}
+ const seq=(await (await action(request)).json()).seq
+ assert(Number.isInteger(seq))
+ assert.equal((await (await action(request)).json()).seq,seq)
+ assert.equal((await action({id,action:'cancel',value:String(seq)})).status,200)
+ console.log('PASS independent write cooldown, HTTP revision fence and deduplicated click')
  assert.equal(modified.cards[0].a.includes('原生版測試'),true)
  assert.equal((await get(alternate)).status,404)
  await rewrite({...d,time:d.time-60000})

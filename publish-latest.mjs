@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {isDeepStrictEqual} from 'node:util'
-import {catalog,root,end,read} from './candidates.mjs'
+import {catalog,root,start,end,read} from './candidates.mjs'
+import {reconcileProjects} from './store.mjs'
 import {mayUpdate,needsTurn,versionOf} from './live-cache.mjs'
 process.umask(0o077)
 const file=name=>path.join(root,name)
@@ -12,19 +13,25 @@ const staged=name=>JSON.parse(fs.readFileSync(stage(name),'utf8'))
 const uuid=v=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(v)
 const exists=f=>fs.existsSync(file(f))
 const metaName=f=>/^(?:sections|projects|requested|latest-\d+)\.json$/.test(f)
-function begin(){
+function begin(initial=false){
  if(exists('pause'))return {status:'paused'}
  if(exists('intake.lock')||exists('bridge'))return {status:'busy'}
  const until=exists('backoff')?Number(fs.readFileSync(file('backoff'),'utf8')):0
  if(!Number.isFinite(until)||until>Date.now())return {status:'cooldown',until}
- if(catalog().rows.some(t=>t.live&&needsTurn(t)))return {status:'resume'}
+ if(initial){
+  if(exists('source.json')||exists('offline'))return {status:'exists'}
+ }else if(catalog().rows.some(t=>t.live&&needsTurn(t)))return {status:'resume'}
  const key=randomUUID()
  try{fs.mkdirSync(file('intake.lock'))}catch(e){if(e.code==='EEXIST')return {status:'busy'};throw e}
+ if(exists('pause')||exists('bridge')){
+  fs.rmdirSync(file('intake.lock'))
+  return {status:exists('pause')?'paused':'busy'}
+ }
  try{fs.writeFileSync(stage('latest'),key,{flag:'wx'})}
  catch(e){fs.rmdirSync(file('intake.lock'));throw e}
- return {key,end}
+ return {key,start,end}
 }
-function metadata(op,{key,name,data,until}){
+function metadata(op,{key,name,data,until,page}){
  if(!uuid(key)||fs.readFileSync(stage('latest'),'utf8')!==key)throw Error('非本次擷取鎖')
  if(op==='abort'){
   if(until){
@@ -39,7 +46,20 @@ function metadata(op,{key,name,data,until}){
   fs.rmdirSync(file('intake.lock'))
   return {status:'stopped'}
  }
- if(op!=='stage'||!metaName(name)||exists('pause')||exists('bridge'))throw Error('無法暫存清單')
+ if(exists('pause')||exists('bridge'))throw Error('無法暫存清單')
+ if(op==='index-commit'){
+  if(exists('source.json')||exists('offline')||!Number.isSafeInteger(page)||page<1)throw Error('拒絕覆寫既有索引')
+  const projects=staged('projects.json'),sections=staged('sections.json')
+  for(const dir of ['turns','pages'])fs.mkdirSync(file(dir),{recursive:true})
+  for(let i=0;i<page;i++)fs.renameSync(stage('latest-'+i+'.json'),file('pages/'+i+'.json'))
+  // The source marker is the last file published. A partial staging area
+  // never becomes a usable inbox, and cannot replace an existing source.
+  fs.writeFileSync(stage('requested.json'),JSON.stringify({sections,projects,page,at:Date.now()}),{flag:'wx'})
+  fs.linkSync(stage('requested.json'),file('source.json'))
+  metadata('abort',{key})
+  return {status:'indexed',pages:page}
+ }
+ if(op!=='stage'||!metaName(name))throw Error('無法暫存清單')
  fs.writeFileSync(stage(name),JSON.stringify(data),{flag:'wx'})
  return {status:'ok'}
 }
@@ -124,6 +144,7 @@ export function publish(key,commit=false){
  fs.renameSync(output,file('refresh.json'))
  const activeIds=new Set(catalog().rows.filter(t=>t.live).map(t=>t.id))
  if(!isDeepStrictEqual(activeIds,new Set(ids)))throw Error('新增清單回讀失敗')
+ counts.reconciled=reconcileProjects([...seen.values()],Math.floor(until*1000))
  for(const name of files)if(name!=='latest')fs.unlinkSync(stage(name))
  guard()
  fs.unlinkSync(stage('latest'))
@@ -132,9 +153,9 @@ export function publish(key,commit=false){
 }
 if(process.argv[1]?.endsWith('/publish-latest.mjs')){
  const op=process.argv[2]
- if(op==='begin')console.log(JSON.stringify(begin()))
+ if(op==='begin'||op==='index')console.log(JSON.stringify(begin(op==='index')))
  else{
   const input=fs.readFileSync(0,'utf8').trim()
-  console.log(JSON.stringify(['stage','abort'].includes(op)?metadata(op,JSON.parse(input)):publish(input,op==='commit')))
+  console.log(JSON.stringify(['stage','abort','index-commit'].includes(op)?metadata(op,JSON.parse(input)):publish(input,op==='commit')))
  }
 }

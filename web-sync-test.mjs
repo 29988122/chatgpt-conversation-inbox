@@ -62,5 +62,27 @@ try{
  assert.equal(await worker(tools,next.id),'ignored')
  save('backoff',Date.now()+5000)
  assert.throws(()=>requestSync(()=>{}),/限流/)
+ fs.rmSync(root+'/backoff')
+ const rate=requestSync(()=>{})
+ let historyReads=0,writes=0
+ const limited={...tools,
+  mcp__codex_app__list_threads:async a=>{if(a.mode)historyReads++;return tools.mcp__codex_app__list_threads(a)},
+  mcp__codex_app__move_thread_to_sidebar_section:async()=>{
+   writes++
+   return {isError:true,content:[{text:'Too many requests'}],_meta:{retryAfter:3900}}
+  }}
+ const stopped=await worker(limited,rate.id)
+ assert.equal(stopped.phase,'partial')
+ assert.equal(stopped.reason,'cooldown')
+ assert.equal(stopped.unknown,1)
+ assert.equal(stopped.written,0)
+ assert.equal(historyReads,1)
+ assert.equal(writes,1)
+ assert(stopped.until>=Date.now()+3800000)
+ assert.equal(await worker(limited,rate.id),'ignored')
+ assert.throws(()=>requestSync(()=>{}),/限流/)
+ assert.equal(writes,1)
+ assert.equal(snapshot().cards.find(c=>c.id===ids[1]).job.status,'unknown')
+ console.log('PASS web worker stops before refresh after uncertain write, respects Retry-After and ignores reused request')
  console.log('PASS click > verified write > new turn, single claim, cutoff, keep, failed dispatch, cooldown')
 }finally{fs.rmSync(root,{recursive:true,force:true})}

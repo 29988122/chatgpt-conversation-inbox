@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
 import {root,catalog,read,start,end} from './candidates.mjs'
 import fs from 'node:fs'
@@ -62,15 +63,20 @@ export function sync(){
  })
  known=updated;cache=data;stamp=version;return data
 }
+// Bind the browser action to the version the person actually saw. Draft
+// edits and unrelated cards do not invalidate that last-question snapshot.
+const basisFor=(c,t,d)=>createHash('sha256').update(JSON.stringify([
+ c.id,c.state,c.title??t.title,t.updatedAt,d?.turn,d?.time,d?.finish,d?.status
+])).digest('hex')
 export function snapshot(){
  const {stats,projects,rows,currentDone}=sync(),ids=new Set(rows.map(t=>t.id))
  const jobs=all('SELECT * FROM jobs ORDER BY seq DESC')
  const pending=new Map(jobs.filter(j=>['queued','running','unknown','error'].includes(j.status)).map(j=>[j.id,j]))
  const newerActions=new Set(jobs.filter(j=>j.status==='ok'&&j.at>=(stats.refreshAt||0)).map(j=>j.id))
  const cards=[]
- let excluded=0
+ let excluded=0,outside=0
  for(let c of all('SELECT * FROM cards')){
-  if(!ids.has(c.id))continue
+  if(!ids.has(c.id)&&!pending.has(c.id))continue
   const t=JSON.parse(c.meta),d=JSON.parse(c.detail),time=d?.time||t.updatedAt
   let state=c.state,note=''
   if(!d?.live&&d?.time&&time<start)state='outside'
@@ -78,30 +84,50 @@ export function snapshot(){
   else if(!d)note='尚待取得'
   else if(!d.q&&!d.a)note='未取得文字，請開啟原對話'
   else if(!d.a)note='沒有文字回答'
-  if(state==='outside')continue
+  if(state==='outside'&&!pending.has(c.id)){outside++;continue}
   let job=pending.get(t.id)
+  if(job&&!ids.has(c.id))note='這篇已不在最新待整理清單。保留原操作紀錄，未自動重送。'
   if(currentDone.has(t.id)&&!newerActions.has(t.id)&&!job&&!['project','done'].includes(state)){excluded++;continue}
-  cards.push({id:t.id,title:c.title??t.title,work:t.isWork,time,state,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
+  cards.push({id:t.id,basis:basisFor(c,t,d),title:c.title??t.title,work:t.isWork,time,state,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
    attachments:d?.attachments,attachmentOnly:d?.attachmentOnly,alternate:!!variantFor(t.id,d),
    source:d?.source||'native',cut:d?.truncated,job:job&&{seq:job.seq,action:job.action,status:job.status,note:job.note},draft:c.draft})
  }
  cards.sort((a,b)=>b.time-a.time||a.id.localeCompare(b.id))
- const heartbeat=fs.statSync(path.join(root,'bridge'),{throwIfNoEntry:false})
+ let online=false
+ try{online=Date.now()-fileStamp('bridge')<45000&&read('bridge').interactive===true}catch{}
  const pendingCount=cards.filter(c=>!c.loaded).length
  const latest=fs.statSync(path.join(root,'turns')).mtimeMs
- const until=pendingCount&&fileStamp('backoff')?Number(fs.readFileSync(path.join(root,'backoff'),'utf8')):0
- const retryAt=until>Date.now()?until:0
+ const until=fileStamp('backoff')?Number(fs.readFileSync(path.join(root,'backoff'),'utf8')):0
+ const syncRetryAt=until>Date.now()?until:0
+ const retryAt=pendingCount?syncRetryAt:0
  const intake=!pendingCount?'內容已取得':fs.existsSync(path.join(root,'pause'))?'已暫停':retryAt?'限流等待中':Date.now()-latest<45000?'取得中':'等候續抓'
- return {demo:process.env.INBOX_DEMO==='1',local:!!readMode,stats:{...stats,intake,retryAt,variantError,excluded,outside:rows.length-cards.length-excluded},projects,cards,online:!!heartbeat&&Date.now()-heartbeat.mtimeMs<45000,paused:fs.existsSync(path.join(root,'pause')),prefs:Object.fromEntries(all('SELECT * FROM prefs').map(p=>[p.k,JSON.parse(p.v)])),history:jobs.slice(0,50).map(({seq,id,action,status,at,note,undo})=>({seq,id,action,status,at,note,undo}))}
+ return {demo:process.env.INBOX_DEMO==='1',local:!!readMode,stats:{...stats,intake,retryAt,syncRetryAt,variantError,excluded,outside},projects,cards,online,paused:fs.existsSync(path.join(root,'pause')),prefs:Object.fromEntries(all('SELECT * FROM prefs').map(p=>[p.k,JSON.parse(p.v)])),history:jobs.slice(0,50).map(({seq,id,action,status,at,note,undo})=>({seq,id,action,status,at,note,undo}))}
 }
-export function act({id,action,value='',undo=null}){
+export function act({id,action,value='',undo=null,requestId,basis}){
  const data=sync()
  if(action==='prefs'){run('INSERT OR REPLACE INTO prefs VALUES(?,?)','view',JSON.stringify(value));return}
  if(action==='pause'){let f=path.join(root,'pause');if(value)fs.writeFileSync(f,'');else fs.rmSync(f,{force:true});return}
  if(typeof value!=='string'||value.length>30000)throw Error('內容長度錯誤')
  return transaction(()=>{
   let c=get('SELECT * FROM cards WHERE id=?',id)
-  if(!c||!data.rows.some(t=>t.id===id))throw Error('找不到對話')
+  if(!c)throw Error('找不到對話')
+  if(action==='cancel'&&!readMode){
+   const changed=run("UPDATE jobs SET status='cancelled' WHERE id=? AND seq=? AND status IN ('queued','error')",id,Number(value))
+   if(!changed.changes)throw Error('操作已開始或已結束，無法撤回')
+   return
+  }
+  if((action==='undo'&&(!Number.isSafeInteger(undo)||undo<1))||(action!=='undo'&&undo!==null))throw Error('無效的復原序號')
+  if(requestId!==undefined){
+   if(typeof requestId!=='string'||!/^[a-f0-9-]{36}$/.test(requestId))throw Error('操作識別碼錯誤')
+   const prior=get("SELECT * FROM jobs WHERE json_extract(before,'$.requestId')=?",requestId)
+   if(prior){
+    if(prior.id!==id||prior.undo!==undo||(!undo&&(prior.action!==action||prior.value!==value)))throw Error('操作識別碼重複')
+    return prior.seq
+   }
+  }
+  if(!data.rows.some(t=>t.id===id)&&!(action==='undo'&&c.state==='project'))throw Error('對話已不在清單中，未送出')
+  if(basis!==undefined&&['rename','project','reply','pin','unpin','undo'].includes(action)&&
+   basis!==basisFor(c,JSON.parse(c.meta),JSON.parse(c.detail)))throw Error('內容或分類已變更，請重整後再確認')
   if(readMode){
    if(action==='undo'){
     const prev=get("SELECT * FROM jobs WHERE id=? AND status='ok' AND undo IS NULL ORDER BY seq DESC LIMIT 1",id)
@@ -112,34 +138,37 @@ export function act({id,action,value='',undo=null}){
    }
    if(action!=='done'||c.state==='done')throw Error('離線版僅支援看完與復原')
    run("UPDATE cards SET state='done' WHERE id=?",id)
-   return run("INSERT INTO jobs(id,action,before,status,at,note) VALUES(?,?,?,'ok',?,?)",id,'done',JSON.stringify({state:c.state}),Date.now(),'僅本機').lastInsertRowid
+   return run("INSERT INTO jobs(id,action,before,status,at,note) VALUES(?,?,?,'ok',?,?)",id,'done',JSON.stringify({state:c.state,requestId}),Date.now(),'僅本機').lastInsertRowid
   }
   if(action==='draft'){run('UPDATE cards SET draft=? WHERE id=?',value,id);return}
   const job=get("SELECT * FROM jobs WHERE id=? AND status IN ('queued','running','error','unknown')",id)
-  if(action==='cancel'&&job&&['queued','error'].includes(job.status)&&String(job.seq)===value){run("UPDATE jobs SET status='cancelled' WHERE seq=?",job.seq);return}
   if(job)throw Error('已有操作尚未確認')
   if(action==='keep'||action==='unkeep'){
    const keep=action==='keep'
    if(keep?(!['inbox','new'].includes(c.state)||!c.detail):c.state!=='kept')throw Error('狀態已變更，請重整')
    const next=keep?'kept':JSON.parse(c.meta).live?'new':'inbox'
    run('UPDATE cards SET state=? WHERE id=?',next,id)
-   return run("INSERT INTO jobs(id,action,value,before,status,at,note) VALUES(?,?,?,?, 'local',?,?)",id,action,'',JSON.stringify({state:c.state}),Date.now(),'僅本機').lastInsertRowid
+   return run("INSERT INTO jobs(id,action,value,before,status,at,note) VALUES(?,?,?,?, 'local',?,?)",id,action,'',JSON.stringify({state:c.state,requestId}),Date.now(),'僅本機').lastInsertRowid
   }
   if(c.state==='kept'&&action!=='open')throw Error('請先取消保留')
   if(undo){
-   const prev=get("SELECT * FROM jobs WHERE id=? AND status='ok' ORDER BY seq DESC LIMIT 1",id)
-   if(!prev||prev.seq!==undo||!['done','pin','unpin','project','rename'].includes(prev.action))throw Error('無法復原')
+   const prev=get("SELECT * FROM jobs WHERE id=? AND status IN ('ok','resolved') AND action NOT IN ('open','check','expand') ORDER BY seq DESC LIMIT 1",id)
+   if(!prev||prev.status!=='ok'||prev.seq!==undo||!['done','pin','unpin','project','rename'].includes(prev.action))throw Error('無法復原')
    const b=JSON.parse(prev.before)
    action=prev.action==='rename'?'rename':prev.action==='project'?'unproject':b.state==='later'?'pin':'unpin'
    value=action==='rename'?b.title:''
   }else if(!['done','pin','unpin','project','rename','reply','open','expand','check'].includes(action))throw Error('未知操作')
   if(action==='project'&&!data.projects.some(p=>p.projectId===value))throw Error('目的地須為雲端專案')
   if(action==='rename'&&(!value.trim()||value.length>200))throw Error('請輸入有效標題')
-  if(action==='reply'&&(!value.trim()||value.length>20000||!snapshot().online))throw Error('同步未啟動，已保留草稿')
+  if(action==='reply'){
+   let ready=false
+   try{ready=Date.now()-fileStamp('bridge')<45000&&read('bridge').interactive===true}catch{}
+   if(!value.trim()||value.length>20000||!ready)throw Error('即時回覆未連線，請保留草稿')
+  }
   if(action==='check'&&c.state!=='waiting')throw Error('目前沒有等候中的回答')
   if(!undo&&['done','project'].includes(c.state)&&!['open','expand'].includes(action))throw Error('這篇已整理')
   const detail=JSON.parse(c.detail)
-  const before=JSON.stringify({state:c.state,turn:detail?.turn,live:detail?.live,exportTime:detail?.source==='export'?detail.time:null,project:c.state==='project'?get("SELECT value FROM jobs WHERE id=? AND action='project' AND status='ok' ORDER BY seq DESC LIMIT 1",id)?.value:null,title:c.title??JSON.parse(c.meta).title})
+  const before=JSON.stringify({requestId,state:c.state,turn:detail?.turn,live:detail?.live,exportTime:detail?.source==='export'?detail.time:null,project:c.state==='project'?get("SELECT value FROM jobs WHERE id=? AND action='project' AND status='ok' ORDER BY seq DESC LIMIT 1",id)?.value:null,title:c.title??JSON.parse(c.meta).title})
   return run("INSERT INTO jobs(id,action,value,before,status,at,undo) VALUES(?,?,?,?,'queued',?,?)",id,action,value,before,Date.now(),undo).lastInsertRowid
  })
 }
@@ -147,27 +176,31 @@ export function queueInfo(limit=Number.MAX_SAFE_INTEGER){
  return get(`SELECT coalesce(max(seq),0) AS "limit",count(*) FILTER(WHERE status='queued') remaining,
  count(*) FILTER(WHERE status='running') running,count(*) FILTER(WHERE status IN ('unknown','error')) review FROM jobs WHERE seq<=?`,limit)
 }
-export function claim(limit=Number.MAX_SAFE_INTEGER){
- if(!Number.isSafeInteger(limit)||limit<0)throw Error('無效的同步範圍')
- const data=sync()
- fs.writeFileSync(path.join(root,'bridge'),'')
+
+// Both the desktop CLI and the loopback server use the same SQLite writer
+// lock. A callback must never wait for network I/O while holding this lock.
+export const withQueue=fn=>transaction(()=>fn({get,run}))
+
+// A positive native project match supersedes a failed "done" intent. Absence
+// from a page is never evidence. Unknown effects must be checked separately.
+export function reconcileProjects(threads,observedAt,limit=Number.MAX_SAFE_INTEGER){
+ if(!Number.isSafeInteger(observedAt)||observedAt>Date.now()||!Number.isSafeInteger(limit))throw Error('無效的核對範圍')
+ const assigned=new Set(threads.filter(t=>t.kind==='chatgpt'&&!t.archived&&!t.isArchived&&
+  typeof t.projectId==='string'&&t.projectId.trim()).map(t=>t.id))
+ if(!assigned.size||readMode||process.env.INBOX_DEMO==='1')return 0
  return transaction(()=>{
-  const job=get("SELECT * FROM jobs WHERE status='queued' AND seq<=? ORDER BY seq LIMIT 1",limit)
-  if(!job)return null
-  if(!data.rows.some(t=>t.id===job.id))throw Error('來源已變更')
-  run("UPDATE jobs SET status='running' WHERE seq=?",job.seq)
-  return {...job,restorePin:job.undo&&JSON.parse(get('SELECT before FROM jobs WHERE seq=?',job.undo).before).state==='later',section:data.sections.find(s=>s.name==='已看完2')?.sectionId}
- })
-}
-export function receipt(seq,status,note=''){
- transaction(()=>{
-  let j=get("SELECT * FROM jobs WHERE seq=? AND status IN ('running','unknown')",seq)
-  if(!j||!['ok','unknown','error'].includes(status))throw Error('回執錯誤')
-  run('UPDATE jobs SET status=?,note=? WHERE seq=?',status,note,seq)
-  if(status!=='ok')return
-  let state={done:'done',pin:'later',unpin:'inbox',project:'project',unproject:JSON.parse(get('SELECT before FROM jobs WHERE seq=?',j.undo||0)?.before||'{}').state,reply:'waiting',check:'inbox'}[j.action]
-  if(state)run('UPDATE cards SET state=? WHERE id=?',state,j.id)
-  if(j.action==='rename')run('UPDATE cards SET title=? WHERE id=?',j.value,j.id)
-  if(j.action==='reply')run("UPDATE cards SET draft='' WHERE id=?",j.id)
+  let resolved=0
+  for(const j of all(`SELECT seq,id,note FROM jobs AS j WHERE status='error' AND action='done'
+    AND undo IS NULL AND seq<=? AND at<=? AND NOT EXISTS
+    (SELECT 1 FROM jobs WHERE id=j.id AND seq>j.seq)`,limit,observedAt)){
+   if(!assigned.has(j.id))continue
+   const c=get('SELECT state,meta FROM cards WHERE id=?',j.id)
+   if(!c||!['inbox','new','later','waiting'].includes(c.state)||JSON.parse(c.meta).kind!=='chatgpt')continue
+   run("UPDATE jobs SET status='resolved',note=? WHERE seq=?",
+    '已確認在 ChatGPT 專案中，保留原分類，未重送。原紀錄：'+(j.note||''),j.seq)
+   run("UPDATE cards SET state='project' WHERE id=?",j.id)
+   resolved++
+  }
+  return resolved
  })
 }
