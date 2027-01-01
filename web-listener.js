@@ -23,6 +23,10 @@ async (tools,{minutes=15,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now
    }else if(state.id){
     const result=await worker(tools,state.id)
     if(result!=='ignored')runs++
+   }else if(state.updates){
+    const run=eval(await sh('cat runner.js'))
+    await run(tools,'updates',{id:state.updates})
+    runs++
    }
    await sleep(50)
   }

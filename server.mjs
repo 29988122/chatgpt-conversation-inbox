@@ -1,6 +1,7 @@
 import {directActions,ticket} from './direct-state.mjs'
 import {submitDirect,maintainDirect} from './immediate.mjs'
 import {desktopOpener} from './desktop.mjs'
+import {requestUpdate,setUpdates,updateStatus} from './updates.mjs'
 import {root} from './candidates.mjs'
 import {requestSync,status,listening} from './web-sync.mjs'
 import http from 'node:http'
@@ -11,6 +12,19 @@ const navigate=desktopOpener()
 const port=Number(process.env.PORT||8797),host='127.0.0.1:'+port,token=randomUUID()
 const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/reading.mjs':['reading.mjs','text/javascript'],'/style.css':['style.css','text/css']}
 let state,metadata,stamp,cached,delta
+// A second tab may be a few local changes behind. Retain only IDs, never
+// old bodies. Reconstruct a patch from the latest snapshot on demand.
+const trail=[]
+function since(rev){
+ if(!rev)return
+ const start=trail.findIndex(r=>r.base===rev)
+ if(start<0)return
+ const steps=trail.slice(start)
+ const ids=new Set(steps.flatMap(s=>s.ids))
+ const {cards,...info}=state
+ const order=steps.some(s=>s.reordered)?cards.map(c=>c.id):undefined
+ return {...info,base:rev,changes:cards.filter(c=>ids.has(c.id)),order}
+}
 function sameCard(a,b){
  return Object.keys(a).every(k=>a[k]===b[k]||(k==='job'&&JSON.stringify(a[k])===JSON.stringify(b[k])))
 }
@@ -21,10 +35,16 @@ function updateState(){
  // An external writer may have committed during the read. Recheck on the next request.
  stamp=stateStamp()===version?version:null
  const stable=state&&cards.length===state.cards.length&&cards.every((c,i)=>c.id===state.cards[i].id)
- const changes=stable?cards.filter((c,i)=>!sameCard(c,state.cards[i])):null
+ const previous=state&&!stable?new Map(state.cards.map(c=>[c.id,c])):null
+ const changes=stable?cards.filter((c,i)=>!sameCard(c,state.cards[i])):
+  previous?cards.filter(c=>!previous.has(c.id)||!sameCard(c,previous.get(c.id))):null
  if(stable&&!changes.length&&metadata===meta)return
  const rev=randomUUID()
- delta=stable?{...info,base:state.rev,rev,changes}:null
+ delta=state?{...info,base:state.rev,rev,changes,...(!stable?{order:cards.map(c=>c.id)}:{})}:null
+ if(delta){
+  trail.push({base:delta.base,ids:changes.map(c=>c.id),reordered:!stable})
+  if(trail.length>8)trail.shift()
+ }
  state={...info,cards,rev}
  metadata=meta
  cached=null
@@ -50,7 +70,12 @@ http.createServer(async(req,res)=>{
    updateState()
    const rev=url.searchParams.get('rev')
    if(rev===state.rev)return end(204)
-   if(delta&&url.searchParams.get('changes')==='1'&&rev===delta.base)return end(200,JSON.stringify(delta))
+   const diff=url.searchParams.get('changes')
+   if(delta&&rev===delta.base&&(diff==='2'||diff==='1'&&!delta.order))return end(200,JSON.stringify(delta))
+   if(diff==='2'){
+    const patch=since(rev)
+    if(patch)return end(200,JSON.stringify(patch))
+   }
    cached??=JSON.stringify(state)
    return end(200,cached)
   }
@@ -62,8 +87,11 @@ http.createServer(async(req,res)=>{
    if(process.env.INBOX_DEMO==='1')return end(200,JSON.stringify({phase:'idle',demo:true}))
    if(fs.statSync(root+'/offline',{throwIfNoEntry:false})?.isFile())return end(403)
    const {id,...result}=req.method==='GET'?status():requestSync()
-   return end(200,JSON.stringify({...result,listening:listening(),direct:!!inspectQueue(ticket)}))
+   return end(200,JSON.stringify({...result,listening:listening(),direct:!!inspectQueue(ticket),updates:updateStatus()}))
   }
+  if(req.method==='POST'&&req.url==='/updates')return end(200,JSON.stringify(requestUpdate()))
+  if(req.method==='POST'&&['/updates/enable','/updates/disable'].includes(req.url))
+   return end(200,JSON.stringify(setUpdates(req.url==='/updates/enable')))
   if(req.method==='POST'&&req.url==='/action'){
    let body='';req.setEncoding('utf8')
    for await(let chunk of req){body+=chunk;if(body.length>200000)return end(413)}

@@ -14,7 +14,7 @@ check_reader() {
 }
 if ! check_reader; then
   mkdir -p "$INBOX_HOME/runtime"
-  cp immediate.mjs direct-state.mjs desktop.mjs web-sync.mjs writer.mjs server.mjs store.mjs candidates.mjs app.js reading.mjs index.html style.css "$INBOX_HOME/runtime/"
+  cp updates.mjs update-state.mjs immediate.mjs direct-state.mjs desktop.mjs web-sync.mjs writer.mjs server.mjs store.mjs candidates.mjs app.js reading.mjs index.html style.css "$INBOX_HOME/runtime/"
   cli=${CODEX_APP_RUNTIME_CLI_PATH:-/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex}
   if [[ ! -x "$cli" ]]; then cli=$(command -v codex || true); fi
   node --input-type=module - "$cli" <<'JS'

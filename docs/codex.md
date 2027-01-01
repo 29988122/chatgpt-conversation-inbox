@@ -36,7 +36,7 @@ text(await run(tools, "sync", {minutes:15}))
 
 ## 本機服務與更新
 
-啟動器將十二個執行檔複製到私人資料目錄下的 runtime，並使用目前登入階段的 launchctl 工作 local.chat-inbox.reader 啟動。沒有設置開機自動執行。要停止請執行 `launchctl remove local.chat-inbox.reader`。更新程式後先停止再雙擊啟動器，並重整網頁。限流與跨截止日擷取測試可用 `node intake-test.mjs`。以 `node reader-test.mjs` 在獨立暫存目錄測試大量擷取後的排序、分頁與增量更新，無須登入或連線雲端。
+啟動器將十四個執行檔複製到私人資料目錄下的 runtime，並使用目前登入階段的 launchctl 工作 local.chat-inbox.reader 啟動。沒有設置開機自動執行。要停止請執行 `launchctl remove local.chat-inbox.reader`。更新程式後先停止再雙擊啟動器，並重整網頁。限流與跨截止日擷取測試可用 `node intake-test.mjs`。以 `node reader-test.mjs` 在獨立暫存目錄測試大量擷取後的排序、分頁與增量更新，無須登入或連線雲端。
 
 ## 官方匯出與背景補缺
 
@@ -96,6 +96,23 @@ text(await eval(source.output)(tools,'refresh',{max:10,interval:60000}))
 已有清單時也可直接執行 pickup.js，使用 `{latest:true,max:10,interval:60000}`。先審查 pickup-cache.mjs 和 live-cache.mjs。用 `node pickup-cache.mjs summary latest` 查新增清單，省略 latest 則查原始清單。只做唯讀擷取，不處理分類佇列。原生回傳限流時立即停止該批，保留已取得的資料，等候冷卻時間結束後再繼續。
 
 已收錄的截止後對話若更新時間改變，會重新核對最後一輪。原始資料先保留在私人資料夾的 prior-live。含草稿、有未確認操作或已分類的對話會保留既有內容，計入 protectedCount。原始截止日之前的固定清單仍以當時的匯出核對結果為準。可用 `node latest-test.mjs` 及 `node pickup-test.mjs` 測試新舊資料並存、專案與分區排除、斷點續抓、單次補取與寫入保護。
+
+### 自動增量更新
+
+收到「拾頁自動增量更新」時，核對本專案的 `runner.js`、`auto-worker.js` 與 `update-control.mjs`。在 functions.exec 只代入這次的請求 ID，等候完成。只回報狀態和筆數。已接手、已過期或沒有對應請求時直接結束。不以 `sync`、`refresh` 或歷史補抓代替。
+
+```js
+const src=await tools.exec_command({cmd:'cat runner.js'})
+if(src.exit_code!==0)throw Error('missing adapter')
+const id='在這裡代入本次請求 ID'
+text(await eval(src.output)(tools,'updates',{id}))
+```
+
+- 網頁開啟、恢復連線或回到可見狀態時，先向本機查詢。距上次完成檢查或手動盤點至少 15 分鐘才開新批次。只有可見的頁面會繼續通知本機，關閉頁面後已發出的請求可能完成。40 秒內沒有可見頁面回報就停止後續讀取。閒置時沒有常駐的雲端輪詢。
+- 網頁不能指定來源、對話、游標或寫入操作。所有分頁共用同一份私人進度 `updates.json`。每張請求只能被一個接收者領取，90 秒未接手或失聯即失效。優先交給已運作的按鍵接收器，否則喚醒已設定的專案對話。接手訊息不含標題、內文或對話 ID。
+- 僅使用 `list_threads` 和 `read_thread`。從最近更新的 50 筆開始，與上次檢查重疊兩分鐘。每批最多四頁、三篇內文，其他部分保留進度。只有出現符合範圍的候選才查已看完與釘選分區，跳過封存、已有專案、已分類、含草稿或有待辦的項目。相同版本沿用本機副本。固定歷史清單不回掃內文。
+- 原生讀取間隔至少兩秒，問答與既有補抓流程共用 60 秒間隔。遇到 429 時所有讀寫遵守共用冷卻時間，取 30 分鐘與服務要求的較長者。其他接手或來源錯誤從 15 分鐘起逐次退讓，上限兩小時。即時操作或手動同步開始後，背景工作在下一次本機檢查時讓路。等待時不持有資料庫鎖或擷取鎖。
+- 盤點可單獨暫停自動更新。可用 `node update-test.mjs` 與 `node reader-test.mjs` 隔離驗證，多分頁、逾時、讀取中斷、冷卻與舊佇列都不需操作真實帳號。
 
 ### 即時操作
 

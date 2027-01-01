@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto'
 import {execFile} from 'node:child_process'
 import {setTimeout as delay} from 'node:timers/promises'
 import {pendingTicket} from './direct-state.mjs'
+import {waitingUpdate} from './update-state.mjs'
 import {root} from './candidates.mjs'
 import {queueInfo,withQueue} from './store.mjs'
 import {recoverExpired,blockedReason,webStatus as status,saveWebStatus as save} from './writer.mjs'
@@ -25,7 +26,9 @@ function listenerOperation(op,key,sql){
  const ticket=pendingTicket(sql)
  if(ticket?.phase==='waiting')return {direct:ticket.id}
  const state=status()
- return state.phase==='waiting'?{id:state.id}:{}
+ if(state.phase==='waiting')return {id:state.id}
+ const updates=waitingUpdate()
+ return updates?{updates}:{}
 }
 const active=['waiting','writing','fetching']
 function blocked(sql){
@@ -82,7 +85,7 @@ if(process.argv[1]?.endsWith('/web-sync.mjs')){
   let result=listen(id,op)
   if(id==='tick'&&process.argv[4]==='wait'){
    const until=Date.now()+4000
-   while(!result.id&&!result.direct&&!result.closed&&Date.now()<until){
+   while(!result.id&&!result.direct&&!result.updates&&!result.closed&&Date.now()<until){
     await delay(250)
     result=listen(id,op)
    }

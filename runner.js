@@ -31,6 +31,14 @@ async (tools,mode='resume',opts={})=>{
   }
   return d
  }
+ if(mode==='updates'){
+  const update=eval(await shell('cat auto-worker.js'))
+  const read=(name,args)=>{
+   if(!['list_threads','read_thread'].includes(name))throw Error('read-only update')
+   return call(name,args)
+  }
+  return update({id:opts.id,shell,call:read,control:opts.control})
+ }
  if(mode==='refresh'){
   const refresh=eval(await shell('cat latest.js'))
   const metadata=await refresh({call,shell,sleep})

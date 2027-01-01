@@ -21,10 +21,20 @@ export function matchesContent(card,filter){
 
 export function readState(next,previous){
  if(Array.isArray(next.cards))return {...next,cards:next.cards.map(prepareCard)}
- const {base,changes,...info}=next
+ const {base,changes,order,...info}=next
  if(!previous||base!==previous.rev||!Array.isArray(changes))return null
  const patch=new Map(changes.map(c=>[c.id,prepareCard(c)]))
  if(patch.size!==changes.length)return null
+ if(order!==undefined){
+  if(!Array.isArray(order)||new Set(order).size!==order.length)return null
+  const old=new Map(previous.cards.map(c=>[c.id,c]))
+  const cards=order.map(id=>{
+   const c=patch.get(id)||old.get(id)
+   patch.delete(id)
+   return c
+  })
+  return patch.size||cards.some(c=>!c)?null:{...info,cards}
+ }
  const cards=previous.cards.map(c=>{
   const newer=patch.get(c.id)
   if(!newer)return c
@@ -32,6 +42,22 @@ export function readState(next,previous){
   return newer
  })
  return patch.size?null:{...info,cards}
+}
+
+// Preserve the current reading surface, but never substitute an old version
+// for a foreground action, a draft, a withdrawal or a missing conversation.
+export function holdIncoming(held,before,after,visibleIds,reading){
+ const previous=new Map(before.map(c=>[c.id,c]))
+ const keep=new Map()
+ for(const c of after){
+  const old=previous.get(c.id)
+  if(!c.live||c.job||old?.job||c.draft||old?.draft||old&&c.state!==old.state)continue
+  if(held.has(c.id))keep.set(c.id,held.get(c.id))
+  else if(reading&&!old)keep.set(c.id,null)
+  else if(reading&&visibleIds.has(c.id)&&old?.loaded&&
+   (c.basis!==old.basis||c.q!==old.q||c.a!==old.a))keep.set(c.id,old)
+ }
+ return keep
 }
 
 export function currentPage(list,limit,offset){

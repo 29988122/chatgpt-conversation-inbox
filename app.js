@@ -1,4 +1,4 @@
-import {currentPage,placeCards,matchesContent,readState,readable} from './reading.mjs'
+import {currentPage,placeCards,matchesContent,readState,readable,holdIncoming} from './reading.mjs'
 const $=s=>document.querySelector(s),main=$('main'),dlg=$('dialog'),body=$('#body')
 const token=$('meta[name=nonce]').content
 const paths={
@@ -25,6 +25,12 @@ function receipt(j){
  return verb+' · '+(j.status==='ok'?'已確認':j.note||statusText[j.status])
 }
 const fields=['order','search','size']
+let held=new Map(),touched=false,lastInput=0,updates
+const opened=Date.now()
+for(const name of ['pointerdown','keydown','input','wheel','touchstart'])document.addEventListener(name,()=>{
+ touched=true
+ lastInput=Date.now()
+},{capture:true,passive:true})
 let data,tab='inbox',slots=[],offset=0,focus=0,list=[],limit=9,selection=null,rev='',busy=false,timer,saveTimer
 const date=t=>new Date((t+28800)*1000).toISOString().slice(0,16).replace('T',' ')
 function node(tag,text,cls){const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el}
@@ -66,7 +72,7 @@ async function refresh(force=false){
  if(busy){if(force)setTimeout(()=>refresh(true),300);return}
  busy=true
  try{
-  const update=await request('/state?changes=1&rev='+rev)
+  const update=await request('/state?changes=2&rev='+rev)
   if(!update)return
   const res=readState(update,data)||readState(await request('/state'))
   if(!data){
@@ -74,13 +80,18 @@ async function refresh(force=false){
    fields.forEach(k=>{if(v[k]!=null)$('#'+k).value=v[k]})
   }
   // Saving the current view must not replace controls or text the user is selecting.
-  const redraw=force||!data||update.changes?.length!==0||update.base!==rev||
+  const redraw=force||!data||!!update.order||update.changes?.length!==0||update.base!==rev||
    data.online!==res.online||JSON.stringify(data.stats)!==JSON.stringify(res.stats)
   const finished=data&&res.history.filter(j=>j.direct&&!inFlight(j)&&j.status!=='cancelled'&&
    data.history.some(old=>old.seq===j.seq&&inFlight(old)))
+  if(data&&!res.local&&!res.demo){
+   const reading=touched||offset>0||selection||dlg.open||Date.now()-opened>=30000
+   held=holdIncoming(held,data.cards,res.cards,new Set(slots.map(c=>c.id)),reading)
+   if(!reading&&update.order)slots=[]
+  }
   data=res;rev=res.rev
   if(data.local){$('#sync').hidden=true;$('#syncNote').hidden=true}
-  if(redraw)render()
+  if(redraw)render(!force&&held.size>0)
   if(finished?.length){
    const attention=finished.find(j=>j.status==='error'||j.status==='unknown')
    toast(receipt(attention||finished[0])+(finished.length>1?' · 本次 '+finished.length+' 筆詳見盤點':''))
@@ -95,8 +106,9 @@ function matches(c){
  const q=$('#search').value.trim().toLowerCase()
  return !q||[c.title,c.question,c.a].some(x=>x?.toLowerCase().includes(q))
 }
-function reset(){main.replaceChildren();slots=[];focus=offset=0;selection=null;render();remember()}
-function render(){
+function reset(){held.clear();main.replaceChildren();slots=[];focus=offset=0;selection=null;render();remember()}
+$('#incoming').onclick=()=>{tab='inbox';$('#search').value='';$('#order').value='desc';reset()}
+function render(preserve=false){
  if(!data)return
  const counts={},pending=data.cards.filter(c=>!c.loaded).length
  for(const c of data.cards)counts[group(c)]=(counts[group(c)]||0)+1
@@ -107,7 +119,11 @@ function render(){
  const progress=data.stats.intake+' · '+(data.cards.length-pending)+' / '+data.cards.length
  $('#report').textContent='盤點 ↗'
  $('#report').title=progress
- list=data.cards.filter(c=>group(c)===tab&&matches(c))
+ $('#incoming').hidden=!held.size
+ $('#incoming').textContent='查看 '+held.size+' 篇更新 ↑'
+ $('#incoming').title='回到最新對話，顯示本次新增與更新的內容'
+ list=data.cards.map(c=>held.has(c.id)?held.get(c.id):c).filter(c=>c&&group(c)===tab&&matches(c))
+ if(held.size)list.sort((a,b)=>b.time-a.time||a.id.localeCompare(b.id))
  if($('#order').value==='asc')list.reverse()
  const capacity=main.clientWidth>=1230?3:main.clientWidth>=820?2:1
  limit=Number($('#size').value)||capacity
@@ -115,6 +131,12 @@ function render(){
  const previous=offset===pageState.offset?slots:[]
  offset=pageState.offset
  slots=placeCards(pageState.slots,previous)
+ $('#prev').disabled=offset===0;$('#next').disabled=offset+limit>=list.length
+ $('#range').textContent=(list.length?offset+1:0)+'–'+Math.min(offset+limit,list.length)+' / '+list.length
+ $('#batch').textContent=selection?'選取 '+selection.size+' 篇 ▾':'選取'
+ // A background arrival may change the counters, but it must not tear
+ // down any unchanged article, text selection or focused action.
+ if(preserve===true&&slots.length&&previous.length===slots.length&&slots.every((c,i)=>c===previous[i]))return
  main.classList.toggle('multi',slots.length>capacity)
  const cols=Math.min(slots.length,capacity,[6,9].includes(limit)?3:4)
  focus=Math.max(0,Math.min(focus,slots.length-1))
@@ -145,9 +167,6 @@ function render(){
   if($('#search').value)empty.append(button('清除搜尋',()=>{$('#search').value='';reset()}))
   main.append(empty)
  }
- $('#prev').disabled=offset===0;$('#next').disabled=offset+limit>=list.length
- $('#range').textContent=(list.length?offset+1:0)+'–'+Math.min(offset+limit,list.length)+' / '+list.length
- $('#batch').textContent=selection?'選取 '+selection.size+' 篇 ▾':'選取'
 }
 function rich(text){
  const el=node('div',null,'answer')
@@ -355,6 +374,15 @@ function operate(c,k){
   toast('正在開啟 Codex…')
   return post('open',c.id).then(()=>toast('已交給 Codex 開啟'))
  }
+ if(held.get(c.id)===c&&['reply','rename','project','pin','unpin'].includes(k)){
+  const fresh=data.cards.find(x=>x.id===c.id)
+  if(!fresh)return toast('這篇已離開清單，請重新整理')
+  c=fresh
+  if(k==='pin'||k==='unpin'){
+   detail(c)
+   return toast('這篇剛更新，請確認新內容後再點一次')
+  }
+ }
  if(k==='project')return projects([c])
  if(k!=='reply'&&k!=='rename')return submit(c,k)
  modal(verbs[k]+' · '+c.title)
@@ -445,7 +473,22 @@ function report(){
   s.variantError?'本機對照檔無法讀取。已保留目前版本，請重新核對匯出檔。':'有 '+number('compare')+' 筆同一輪的兩個版本可比對。展開後可切換原生與官方匯出版，文字差異可能來自引文、格式或內文。',
   '改名、回覆、移至專案和釘選會立即請 Codex 處理，可能使用 Codex 額度。「同步」用於看完、其他待同步操作與新對話。未送出或結果未確認的操作不會自動重送。'
  ])body.append(node('p',t))
- if($('#syncNote').textContent)body.append(node('p',$('#syncNote').title))
+ if(updates?.reason==='checkpoint')body.append(node('p','自動更新進度無法讀取，已停止背景擷取。請檢查本機進度檔。','warn'))
+ else if(updates&&!data.demo){
+  body.append(node('h3','自動更新新對話'))
+  const last=updates.lastAt?'上次檢查 '+date(updates.lastAt/1000)+'。':'尚未完成首次檢查。'
+  const reason={desktop:'尚未設定桌面連線。',failed:'桌面未接收。',expired:'桌面接手逾時。',auth:'請檢查登入與權限。',unavailable:'來源暫時無法使用。',invalid:'清單或分區未通過核對。',pagination:'分頁順序異常，已保留原清單。',no_progress:'無法核對來源對話。',cooldown:'已依限流要求暫停。'}[updates.reason]
+  const plan=updates.disabled?'自動更新已關閉。':data.paused?'已暫停內容取得。':updates.active?'背景檢查中。':
+   (reason||'')+(updates.reason==='desktop'?'':updates.nextAt>Date.now()?'最快 '+date(updates.nextAt/1000)+' 再檢查。':'回到清單後會檢查新對話。')
+  const result=updates.added||updates.updated||updates.skipped?' 這批新增 '+updates.added+' 篇，更新 '+updates.updated+' 篇。'+(updates.skipped?' 略過 '+updates.skipped+' 篇不符條件或沒有可讀內容的對話。':''):''
+  body.append(node('p',last+plan+result+(updates.pending?' 尚有 '+updates.pending+' 篇等候讀取。':'')),
+   node('p','開啟或返回頁面時檢查，頁面可見時每 15 分鐘更新。只讀新對話和變更的最後一輪，不提交待同步項目。桌面接手可能使用 Codex 額度。'),
+   button(updates.disabled?'啟用自動更新':'暫停自動更新',async()=>{
+    updates=await request(updates.disabled?'/updates/enable':'/updates/disable',{})
+    report()
+   }))
+ }
+ if($('#syncNote').textContent&&$('#syncNote').title)body.append(node('p',$('#syncNote').title))
  if(syncPhase==='waiting'||syncPhase==='expired'||syncPhase==='failed'){
   body.append(node('p','如果桌面對話沒有自動接手，可複製指令貼到拾頁的 Codex 對話。接手後的 15 分鐘內，每次按同步都會直接處理。'))
   body.append(button('複製同步指令',async()=>{
@@ -485,10 +528,11 @@ document.onkeydown=e=>{
  if(action&&(!data.local||k==='d')&&!c.job&&tab==='inbox'&&(c.loaded||k==='d')){e.preventDefault();operate(c,action)}
 }
 await refresh()
-// Poll only the local revision. No cloud reads or writes on a timer.
+// The receipt loop only polls local revisions. Cloud checks use the
+// independent, server-gated updates endpoint below.
 let lastRead=Date.now()
 function checkReceipts(){
- if(document.hidden||dlg.open||busy)return
+ if(document.hidden||dlg.open||busy||!liveAction()&&window.getSelection()?.toString())return
  if(liveAction()||Date.now()-lastRead>=5000){lastRead=Date.now();refresh()}
 }
 setInterval(checkReceipts,750)
@@ -496,6 +540,28 @@ document.addEventListener('visibilitychange',checkReceipts)
 
 const syncButton=$('#sync'),syncNote=$('#syncNote')
 let syncPhase='',checking=false
+let asking=false,askAfter=0
+async function checkUpdates(){
+ const now=Date.now()
+ if(!updates||updates.disabled||updates.reason==='desktop'||data?.local||data?.demo||data?.paused||document.hidden||!navigator.onLine||
+    asking||now<askAfter||now-lastInput<1500||dlg.open||selection||submitting.size||batching||liveAction()||
+    ['waiting','writing','fetching'].includes(syncPhase)||data?.stats.syncRetryAt>now||
+    !updates.active&&updates.nextAt>now)return
+ asking=true
+ askAfter=now+12000
+ try{updates=await request('/updates',{})}
+ catch{askAfter=Date.now()+60000}
+ finally{asking=false}
+}
+function updateNote(u){
+ if(u?.reason==='checkpoint')return '自動更新已暫停 · 查看盤點'
+ if(!u||u.disabled)return ''
+ if(u.reason==='desktop')return '自動更新未連線 · 查看盤點'
+ if(u.active)return u.phase==='fetching'?'正在讀取新對話':'正在檢查新對話'
+ if(u.phase==='failed'||u.phase==='expired')return '自動更新暫停 · 稍後再試'
+ if(u.pending)return '待取得 '+u.pending+' 篇新對話'
+ return u.lastAt?'已檢查新對話 · '+date(u.lastAt/1000).slice(5):''
+}
 async function syncStatus(start=false){
  if(data?.local||checking&&!start)return
  if(start&&syncButton.disabled)return
@@ -504,6 +570,7 @@ async function syncStatus(start=false){
  try{
   const r=await request('/sync',start?{}:undefined)
   if(r.demo){syncButton.disabled=true;syncButton.textContent='範例模式';syncButton.title='不會寫入雲端';return}
+  updates=r.updates
   const phases={idle:'',waiting:'等待 Codex 接手',writing:'正在寫回 Codex',fetching:'正在取得新對話',
    done:'同步完成',partial:'部分完成，請查看盤點',expired:r.interrupted?'同步中斷，請查看盤點':'Codex 未接手，請查看盤點',failed:'同步中斷，請查看盤點'}
   const active=['waiting','writing','fetching'].includes(r.phase)
@@ -524,14 +591,17 @@ async function syncStatus(start=false){
   const settled=r.phase==='partial'&&r.review>0&&r.remaining===0&&r.missing===0&&['ready','ok','complete'].includes(r.reason)&&!errors&&!unknown
   const label=settled?'未完成項目已處理':r.manual&&r.phase==='waiting'&&!r.listening?'請在 Codex 接手 · 查看盤點':phases[r.phase]||''
   const summary=(last?'上次'+label+' · '+counts:label)+review
-  const desc=cooling?'限流等待至 '+date(until/1000)+' · '+counts:
-   r.direct?(liveAction()?'正在處理即時操作':'即時操作連線中')+review:([reason,summary].filter(Boolean).join(' · '))
+  const auto=!active&&!errors&&!unknown&&!r.direct&&!cooling&&(!syncPhase||syncPhase===r.phase)&&
+   (r.phase==='idle'||r.phase==='done'||settled)&&updateNote(updates)
+  const desc=auto||(cooling?'限流等待至 '+date(until/1000)+' · '+counts:
+   r.direct?(liveAction()?'正在處理即時操作':'即時操作連線中')+review:([reason,summary].filter(Boolean).join(' · ')))
   syncNote.textContent=desc
   syncButton.title=r.direct?'即時操作連線結束後即可同步':'寫回看完與待同步操作，再取得新對話。草稿與上次失敗的操作不會送出。'
-  syncNote.title=r.at?date(r.at/1000)+'　'+desc:''
+  syncNote.title=r.at?date(r.at/1000)+'　'+(auto?summary:desc):''
   syncNote.hidden=!desc
   if(syncPhase&&syncPhase!==r.phase&&!active){await refresh(true);toast(desc)}
   syncPhase=r.phase
+  if(!start&&!active&&!r.direct&&!cooling)checkUpdates()
  }catch(e){syncButton.disabled=false;if(start)toast(e.message)}
  finally{checking=false}
 }
@@ -539,3 +609,5 @@ syncButton.onclick=()=>syncStatus(true)
 syncNote.onclick=report
 await syncStatus()
 setInterval(()=>{if(!document.hidden)syncStatus()},3000)
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncStatus()})
+window.addEventListener('online',()=>syncStatus())

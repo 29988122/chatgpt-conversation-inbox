@@ -2,37 +2,24 @@
 // are included in a desktop wakeup. Only a fresh, local batch ticket.
 import fs from 'node:fs'
 import path from 'node:path'
-import {promisify} from 'node:util'
-import {execFile} from 'node:child_process'
-import {root,read} from './candidates.mjs'
+import {root} from './candidates.mjs'
 import {act,withQueue,inspectQueue} from './store.mjs'
 import {assignTicket,closeTicket,pendingTicket,directActions,ticket,handoffMs} from './direct-state.mjs'
 import {blockedReason,recoverExpired,webStatus} from './writer.mjs'
-import {isId,launchDesktop} from './desktop.mjs'
+import {isId,desktopConfig,signalDesktop} from './desktop.mjs'
 import {listening} from './web-sync.mjs'
 
-const exec=promisify(execFile)
 const configured=()=>fs.existsSync(path.join(root,'desktop.json'))
 const active=()=>['waiting','writing','fetching'].includes(webStatus().phase)
-function desktop(){
- if(!configured())throw Error('尚未設定桌面對話，未送出')
- const {cli,thread,project}=read('desktop.json')
- if(!isId(thread)||!path.isAbsolute(project)||!path.isAbsolute(cli)||
-  !fs.existsSync(path.join(project,'instant-worker.js'))||!fs.existsSync(cli))throw Error('拾頁桌面設定無效，未送出')
- return {cli,thread,project}
-}
-export async function wake(id,{run=exec,launch=launchDesktop}={}){
+export async function wake(id,options){
  if(!isId(id))throw Error('請求識別碼錯誤')
- const {cli,thread,project}=desktop()
  const message='拾頁即時操作 '+id+'。請在本專案依 README「即時操作」用 functions.exec 讀取 instant-worker.js，以此一次性 ID 呼叫並等候完成。只執行此批本人在網頁明確按下的操作與確認送出的回覆，不處理舊清單，不啟動同步。若已處理或過期就結束。勿列出內容。'
  // The desktop already owns the project thread. Do not start a competing
  // CLI writer or use --resume, which can succeed even when the daemon fails.
- const {stdout}=await run(cli,['queue','--thread',thread,'--message',message],{cwd:project,timeout:12000,maxBuffer:65536})
- const ack=stdout?.match(/^Queued message ([a-f0-9-]{36}) for thread ([a-f0-9-]{36})\.?\s*$/m)
- if(!ack||!isId(ack[1])||ack[2]!==thread)throw Error('桌面未確認接收指定對話')
- if(withQueue(sql=>{const s=pendingTicket(sql);return s?.id===id&&s.phase==='waiting'})){
-  await launch('codex://threads/wake/'+thread,true)
- }
+ return signalDesktop('instant-worker.js',message,()=>withQueue(sql=>{
+  const s=pendingTicket(sql)
+  return s?.id===id&&s.phase==='waiting'
+ }),options)
 }
 export function closeWaiting(id,note){
  return withQueue(sql=>{
@@ -53,7 +40,7 @@ export function submitDirect(input,dispatch=wake){
   if(stop||active())throw Error('正在同步、已暫停或離線，未送出')
   const previous=pendingTicket(sql)
   if(fs.existsSync(path.join(root,'bridge'))&&previous?.phase!=='writing')throw Error('其他操作執行中，未送出')
-  if(!previous&&!listening()&&dispatch===wake)desktop()
+  if(!previous&&!listening()&&dispatch===wake)desktopConfig('instant-worker.js')
   wakeup=assignTicket(sql)
   return wakeup.id
  })

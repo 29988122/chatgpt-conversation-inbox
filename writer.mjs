@@ -43,7 +43,7 @@ export function blockedReason(){
  if(exists('offline')||process.env.INBOX_DEMO==='1')return {stop:'offline'}
 }
 
-function cooldown(hint){
+export function cooldown(hint){
  const until=Math.max(expiry(),now()+1800000,Number.isSafeInteger(hint)?hint:0)
  if(!Number.isSafeInteger(until))throw Error('冷卻時間無效')
  const tmp=file('backoff.'+randomUUID())

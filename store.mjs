@@ -93,7 +93,7 @@ export function snapshot(){
   if(currentDone.has(t.id)&&!newerActions.has(t.id)&&!job&&!['project','done'].includes(state)){excluded++;continue}
   const last=requests.get(c.id)
   const waiting=state==='waiting'||state==='later'&&last?.action==='reply'&&JSON.parse(last.before).turn===d?.turn
-  cards.push({id:t.id,basis:basisFor(c,t,d),title:c.title??t.title,work:t.isWork,time,state,waiting,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
+  cards.push({id:t.id,basis:basisFor(c,t,d),title:c.title??t.title,work:t.isWork,live:!!t.live,time,state,waiting,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
    attachments:d?.attachments,attachmentOnly:d?.attachmentOnly,alternate:!!variantFor(t.id,d),
    source:d?.source||'native',cut:d?.truncated,job:job&&{seq:job.seq,action:job.action,status:job.status,note:job.note,direct:!!JSON.parse(job.before).direct},draft:c.draft})
  }
