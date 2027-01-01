@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="nonce" content="INBOX_NONCE">
+<title>拾頁 · Chat Inbox</title>
+<link rel="stylesheet" href="/style.css">
+<header>
+ <b class="brand"><i data-i="book"></i>拾頁</b><nav></nav>
+ <div class="gap"></div>
+ <label><i data-i="search"></i><input id="search" type="search" placeholder="搜尋標題、問題或回答" aria-label="搜尋"></label>
+ <select id="order" aria-label="排序"><option value="desc">新到舊</option><option value="asc">舊到新</option></select>
+ <select id="size" aria-label="版面"><option value="0">自動滿版</option><option value="1">單篇</option><option value="2">兩格</option><option value="3">三格</option><option value="6">六格</option><option value="9">九格</option><option value="12">十二格</option></select>
+ <button id="undo" title="復原上一筆 ⌘Z"><i data-i="undo"></i>復原</button>
+ <button id="sync" class="sync">↻ 同步</button>
+</header>
+<main></main>
+<footer><button id="batch">選取</button><button id="report"></button><button id="help">說明</button>
+<div class="gap"></div><button id="syncNote" aria-live="polite" hidden></button>
+<span class="hint">← → 切換對話　 空白鍵 專讀　 D 看完</span>
+<div class="gap"></div><button id="prev">‹ 上一頁</button><span id="range"></span><button id="next">下一頁 ›</button></footer>
+<dialog><div class="heading"><strong></strong><button id="close" aria-label="關閉">✕</button></div><div id="body"></div></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="/app.js" type="module"></script>
+</html>

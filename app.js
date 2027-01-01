@@ -1,0 +1,455 @@
+import {currentPage,placeCards,matchesContent,readState,readable} from './reading.mjs'
+const $=s=>document.querySelector(s),main=$('main'),dlg=$('dialog'),body=$('#body')
+const token=$('meta[name=nonce]').content
+const paths={
+book:'M12 6C8 3 6 3 2 4v15c4-1 6-1 10 2 4-3 6-3 10-2V4c-4-1-6-1-10 2v15',
+search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+undo:'M9 5 3 11l6 6m-6-6h12q6 0 6 8',
+out:'M14 3h7v7m0-7L10 14M9 5H4v15h15v-5',
+expand:'M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6',
+check:'m4 12 5 5L20 6'}
+const icon=k=>'<svg viewBox="0 0 24 24"><path d="'+paths[k]+'"/></svg>'
+document.querySelectorAll('i').forEach(i=>i.innerHTML=icon(i.dataset.i))
+function glyph(name){
+ const i=node('i');i.innerHTML=icon(name);return i
+}
+const labels={inbox:'待整理',queue:'待同步',done:'已處理'}
+const verbs={chrome:'Chrome 開啟',done:'看完',pin:'釘選',unpin:'取消釘選',project:'移至專案',unproject:'移出專案',reply:'回覆',rename:'重新命名',open:'Codex 開啟',expand:'補取長文',check:'檢查回答'}
+const fields=['order','search','size']
+let data,tab='inbox',slots=[],offset=0,focus=0,list=[],limit=9,selection=null,rev='',busy=false,timer,saveTimer
+const date=t=>new Date((t+28800)*1000).toISOString().slice(0,16).replace('T',' ')
+function node(tag,text,cls){const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el}
+function button(txt,fn,cls){const b=node('button',txt,cls);b.onclick=e=>{e.stopPropagation();Promise.resolve(fn()).catch(err=>toast(err.message))};return b}
+function toast(msg){let el=$('#toast');(dlg.open?dlg:document.body).append(el);el.hidden=false;el.textContent=msg;clearTimeout(timer);timer=setTimeout(()=>el.hidden=true,4200)}
+function modal(title){$('.heading strong').textContent=title;body.replaceChildren();if(!dlg.open)dlg.showModal();dlg.scrollTop=0}
+$('#close').onclick=()=>dlg.close()
+async function request(url,payload){
+ const r=await fetch(url,{method:payload?'POST':'GET',headers:{'X-Inbox':token,'Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined})
+ if(r.status===204)return
+ if(r.status===403)throw Error('閱讀器已重新啟動，請重整頁面')
+ const v=await r.json();if(!r.ok)throw Error(v.error);return v
+}
+const post=(action,id,value,undo)=>request('/action',{action,id,value,undo})
+function remember(){
+ clearTimeout(saveTimer)
+ saveTimer=setTimeout(()=>post('prefs',null,{tab,offset,...Object.fromEntries(fields.map(k=>[k,$('#'+k).value]))}).catch(e=>toast(e.message)),220)
+}
+async function refresh(force=false){
+ if(busy){if(force)setTimeout(()=>refresh(true),300);return}
+ busy=true
+ try{
+  const update=await request('/state?changes=1&rev='+rev)
+  if(!update)return
+  const res=readState(update,data)||readState(await request('/state'))
+  if(!data){
+   let v=res.prefs.view||{};tab=Object.hasOwn(labels,v.tab)&&!(res.local&&v.tab==='queue')?v.tab:'inbox';offset=v.tab===tab&&!v.kind&&!v.content&&!v.from&&!v.to?v.offset||0:0
+   fields.forEach(k=>{if(v[k]!=null)$('#'+k).value=v[k]})
+  }
+  // Saving the current view must not replace controls or text the user is selecting.
+  const redraw=force||!data||update.changes?.length!==0||update.base!==rev||
+   data.online!==res.online||JSON.stringify(data.stats)!==JSON.stringify(res.stats)
+  data=res;rev=res.rev
+  if(data.local){$('#sync').hidden=true;$('#syncNote').hidden=true}
+  if(redraw)render()
+ }catch(e){toast(e.message)}finally{busy=false}
+}
+function group(c){
+ if(c.job)return 'queue'
+ return ['done','project','kept'].includes(c.state)?'done':'inbox'
+}
+function matches(c){
+ const q=$('#search').value.trim().toLowerCase()
+ return !q||[c.title,c.question,c.a].some(x=>x?.toLowerCase().includes(q))
+}
+function reset(){main.replaceChildren();slots=[];focus=offset=0;selection=null;render();remember()}
+function render(){
+ if(!data)return
+ const counts={},pending=data.cards.filter(c=>!c.loaded).length
+ for(const c of data.cards)counts[group(c)]=(counts[group(c)]||0)+1
+ $('nav').replaceChildren(...Object.entries(labels).filter(([k])=>!data.local||k!=='queue').map(([key,label])=>{
+  let b=button(label,()=>{tab=key;reset()},tab===key?'active':'')
+  b.append(node('b',counts[key]||0));return b
+ }))
+ $('#sync').title='先寫回待同步操作，再取得新對話。草稿與上次失敗的操作不會送出。'
+ const progress=data.stats.intake+' · '+(data.cards.length-pending)+' / '+data.cards.length
+ $('#report').textContent='盤點 ↗'
+ $('#report').title=progress
+ list=data.cards.filter(c=>group(c)===tab&&matches(c))
+ if($('#order').value==='asc')list.reverse()
+ const capacity=main.clientWidth>=1230?3:main.clientWidth>=820?2:1
+ limit=Number($('#size').value)||capacity
+ const pageState=currentPage(list,limit,offset)
+ const previous=offset===pageState.offset?slots:[]
+ offset=pageState.offset
+ slots=placeCards(pageState.slots,previous)
+ main.classList.toggle('multi',slots.length>capacity)
+ const cols=Math.min(slots.length,capacity,[6,9].includes(limit)?3:4)
+ focus=Math.max(0,Math.min(focus,slots.length-1))
+ const scroll=new Map([...main.querySelectorAll('article')].map(el=>[el.dataset.id,el.querySelector('.read').scrollTop]))
+ const anchors=new Map()
+ for(const lane of main.children){
+  if(!lane.scrollTop)continue
+  for(const el of lane.children){
+   const top=el.offsetTop-lane.scrollTop
+   if(top+el.offsetHeight>0&&top<lane.clientHeight)anchors.set(el.dataset.id,top)
+  }
+ }
+ main.replaceChildren()
+ if(cols){
+  layout(cols,anchors)
+  for(const el of main.querySelectorAll('article')){
+   const read=el.querySelector('.read')
+   if(slots.length<=capacity&&read.scrollHeight<=read.clientHeight){
+    read.classList.add('fit')
+    if(read.scrollHeight>read.clientHeight)read.classList.remove('fit')
+   }
+   read.scrollTop=scroll.get(el.dataset.id)||0
+  }
+ }
+ $('#batch').hidden=tab!=='inbox'
+ if(!slots.length){
+  const empty=node('div','這裡目前沒有符合條件的對話','empty')
+  if($('#search').value)empty.append(button('清除搜尋',()=>{$('#search').value='';reset()}))
+  main.append(empty)
+ }
+ $('#prev').disabled=offset===0;$('#next').disabled=offset+limit>=list.length
+ $('#range').textContent=(list.length?offset+1:0)+'–'+Math.min(offset+limit,list.length)+' / '+list.length
+ $('#batch').textContent=selection?'選取 '+selection.size+' 篇 ▾':'選取'
+}
+function rich(text){
+ const el=node('div',null,'answer')
+ const inline=(parent,raw)=>{
+  for(const p of raw.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)){
+   if(p.startsWith('**')&&p.endsWith('**'))parent.append(node('strong',p.slice(2,-2)))
+   else if(p.startsWith('`')&&p.endsWith('`'))parent.append(node('code',p.slice(1,-1)))
+   else parent.append(document.createTextNode(p.replace(/^#{1,6} /gm,'')))
+  }
+ }
+ for(const [i,part] of text.split('```').entries()){
+  if(i%2){el.append(node('pre',part));continue}
+  let bullets=null
+  const lines=readable(part).split('\n')
+  for(let n=0;n<lines.length;n++){
+   const line=lines[n]
+   if(!/^[-*] /.test(line))bullets=null
+   if(!line.trim())continue
+   if(/^[-*] /.test(line)){
+    if(!bullets){bullets=node('ul');el.append(bullets)}
+    const li=node('li');inline(li,line.slice(2));bullets.append(li);continue
+   }
+   if(/^\d+\. /.test(line)){
+    const ol=node('ol')
+    for(;n<lines.length&&/^\d+\. /.test(lines[n]);n++){
+     const li=node('li');li.value=parseInt(lines[n],10)
+     inline(li,lines[n].replace(/^\d+\. /,''));ol.append(li)
+    }
+    el.append(ol);n--;continue
+   }
+   if(lines[n].trim().startsWith('|')&&/^\s*\|[ :|\-]+\|\s*$/.test(lines[n+1]||'')){
+    const table=node('table')
+    for(let head=true;n<lines.length&&lines[n].trim().startsWith('|');n++){
+     const row=node('tr')
+     for(const cell of lines[n].trim().replace(/^\||\|$/g,'').split('|')){
+      const td=node(head?'th':'td');inline(td,cell.trim());row.append(td)
+     }
+     table.append(row)
+     if(head){head=false;n++}
+    }
+    el.append(table);n--
+   }else{
+    const tag=/^#{1,6} /.test(line)?'h3':/^> /.test(line)?'blockquote':'p'
+    const block=node(tag,null,/^\s+/.test(line)?'nested':'')
+    inline(block,line.replace(/^> /,''));el.append(block)
+   }
+  }
+ }
+ return el
+}
+// Measure once at the actual column width, then place each next card at the
+// highest free position. Each column has one scrollbar, even for long answers.
+function layout(cols,anchors){
+ const lanes=Array.from({length:cols},()=>node('div',null,'lane'))
+ main.append(...lanes)
+ const cards=slots.map(card)
+ lanes[0].append(...cards)
+ const heights=cards.map(el=>el.offsetHeight)
+ const bottom=lanes.map(()=>0)
+ cards.forEach((el,i)=>{
+  const col=cards.length===cols?i:bottom.indexOf(Math.min(...bottom))
+  el.dataset.index=i
+  lanes[col].append(el)
+  bottom[col]+=heights[i]+8
+ })
+ for(const lane of lanes){
+  const anchor=[...lane.children].find(el=>anchors.has(el.dataset.id))
+  if(anchor)lane.scrollTop=anchor.offsetTop-anchors.get(anchor.dataset.id)
+ }
+}
+function select(i){
+ focus=i
+ for(const el of main.querySelectorAll('article'))el.classList.toggle('focus',Number(el.dataset.index)===i)
+}
+function conversationLink(c){
+ const a=node('a',verbs.chrome,'chrome-link')
+ a.href='https://chatgpt.com/c/'+encodeURIComponent(c.id)
+ a.target='_blank';a.rel='noopener noreferrer'
+ const markDone=!c.job&&['inbox','new','later','waiting'].includes(c.state)
+ a.title='在 Chrome 按住 ⌘ 點擊或用滑鼠中鍵背景開啟'+(markDone?'，同時標為看完':'，維持目前分類')
+ let submitted=false
+ function opened(e){
+  if(!markDone||submitted||!e.isTrusted||e.defaultPrevented)return
+  submitted=true
+  // Leave the link in place until Chrome has processed the native navigation.
+  setTimeout(async()=>{
+   if(!e.defaultPrevented)await submit(c,'done')
+   submitted=false
+  },0)
+ }
+ a.onauxclick=e=>{
+  if(e.button===1&&!e.altKey)opened(e)
+ }
+ a.onmousedown=e=>{if(e.button===0)e.preventDefault()}
+ a.onclick=e=>{
+  e.stopPropagation()
+  if((e.metaKey||e.ctrlKey)&&!e.shiftKey&&!e.altKey)return opened(e)
+  e.preventDefault()
+  toast('請在 Chrome 按住 ⌘ 點擊或用滑鼠中鍵，原分頁會留在前景。')
+ }
+ return a
+}
+function actionRow(c,container){
+ let actions
+ if(data.local)actions=tab==='inbox'?['done']:[]
+ else if(c.job)actions=['chrome']
+ else if(!c.loaded&&tab==='inbox')actions=['done','chrome','open']
+ else if(tab==='done')actions=['chrome','open']
+ else actions=['done','chrome',c.state==='later'?'unpin':'pin','project','rename','reply','open']
+ if(!c.job&&c.state==='waiting')actions.push('check')
+ if(!data.local&&!c.job&&c.cut&&tab==='inbox')actions.push('expand')
+ for(const key of actions){
+  if(key==='chrome'){
+   const link=conversationLink(c)
+   if(data.demo){
+    link.removeAttribute('href')
+    link.onclick=e=>{e.preventDefault();if(!c.job&&tab==='inbox')submit(c,'done')}
+    link.onauxclick=null
+    link.title='範例僅模擬看完'
+   }
+   link.prepend(glyph('out'));container.append(link);continue
+  }
+  const b=button(verbs[key],()=>operate(c,key),key==='done'?'primary':'')
+  if(key==='done')b.prepend(glyph('check'))
+  container.append(b)
+ }
+}
+function card(c,i){
+ const el=node('article',null,focus===i?'focus':'');el.dataset.id=c.id
+ const meta=node('div',null,'meta'),title=node('h2',c.title||'無標題'),copy=node('div',null,'copy read'),tools=node('div',null,'tools actions')
+ if(selection){
+  let box=node('input');box.type='checkbox';box.checked=selection.has(c.id)
+  box.onchange=()=>{if(box.checked)selection.add(c.id);else selection.delete(c.id);render()};meta.append(box)
+ }
+ const stamp=node('time',date(c.time).slice(5));stamp.title=date(c.time)
+ meta.append(stamp)
+ if(c.state==='later')meta.append(node('b','已釘選'))
+ if(c.attachments)meta.append(node('span',c.attachmentOnly?'僅附件':'附件 × '+c.attachments,'attachment'))
+ if(c.draft)meta.append(node('em','草稿'))
+ if(c.cut)meta.append(node('em','節錄'))
+ const zoom=button('專讀',()=>detail(c));zoom.prepend(glyph('expand'));meta.append(zoom)
+ title.title=c.title;title.onclick=()=>detail(c)
+ el.onpointerdown=()=>select(i)
+ copy.onclick=()=>{if(!window.getSelection().toString())detail(c)}
+ if(c.note)copy.append(node('div',c.loaded?c.note:'尚未下載內文，可直接開啟原對話。','warn'))
+ if(c.question){const q=node('div',null,'question');q.append(node('b','我'),node('span',c.question));copy.append(q)}
+ if(c.a)copy.append(rich(c.a))
+ if(c.job){
+  tools.append(node('span',verbs[c.job.action]+' · '+({queued:'排隊中',running:'確認中',unknown:'結果不明',error:'失敗'})[c.job.status]))
+  if(['queued','error'].includes(c.job.status))tools.append(button('撤回',()=>submit(c,'cancel',String(c.job.seq))))
+ }
+ actionRow(c,tools)
+ const head=node('div',null,'card-head cap');head.append(title,meta);if(meta.children.length>3)head.classList.add('extra')
+ el.append(head,copy,tools);return el
+}
+async function submit(c,action,value='',undo){
+ try{
+  await post(action,c.id,value,undo);dlg.close();selection=null
+  if(action==='cancel'||action==='undo'){
+   tab='inbox';slots=[];offset=0
+  }
+  await refresh(true);remember()
+  toast(data.local?(action==='done'?'已在本機標為看完':'已復原'):action==='done'?'已標為看完，等待同步至「已看完2」':action==='cancel'?'已撤回':data.online?'已排入同步':'已存到本機待同步，尚未寫回 Codex')
+ }catch(e){toast(e.message)}
+}
+function detail(c){
+ modal(c.title)
+ const row=node('div',null,'row')
+ actionRow(c,row)
+ const source=c.source==='verified-export'?'原生核對後補全':c.source==='export'?'官方匯出':'Codex 原生'
+ const info=node('div',date(c.time)+'　'+(c.work?'Work':'Chat')+(c.loaded?'　'+source:'')+(c.attachments?'　附件 × '+c.attachments:''),'origin')
+ body.append(row,info)
+ if(c.job)body.append(node('p',c.job.note||'操作尚未完成，請至同步面板查看。','warn'))
+ if(c.note||c.cut)body.append(node('p',!c.loaded?'尚未下載內文，可直接開啟原對話。':c.note||'這是原文節錄，可補取長文或開啟原對話。','warn'))
+ if(c.question)body.append(node('div',c.question,'q'))
+ if(!c.a)return
+ const original=rich(c.a)
+ body.append(original)
+ if(!c.alternate)return
+ let alt,showing=false
+ const compare=button('查看官方匯出版',async()=>{
+  compare.disabled=true
+  try{
+   if(!alt)alt=rich((await request('/alternate?id='+encodeURIComponent(c.id))).answer)
+   if(!info.isConnected||!dlg.open)return
+   if(showing)alt.replaceWith(original)
+   else original.replaceWith(alt)
+   showing=!showing
+   compare.textContent=showing?'返回原生版':'查看官方匯出版'
+   info.firstChild.textContent=date(c.time)+'　'+(c.work?'Work':'Chat')+'　'+(showing?'官方匯出':source)+(c.attachments?'　附件 × '+c.attachments:'')
+  }finally{compare.disabled=false}
+ })
+ info.append(compare)
+}
+function operate(c,k){
+ if(k==='project')return projects([c])
+ if(k!=='reply'&&k!=='rename')return submit(c,k)
+ modal(verbs[k]+' · '+c.title)
+ const reply=k==='reply',input=node(reply?'textarea':'input')
+ if(reply){
+  if(c.question)body.append(node('div',c.question,'q'))
+  if(c.a)body.append(rich(c.a))
+  input.maxLength=20000;input.value=c.draft;input.placeholder='回覆原對話，草稿只存在本機'
+  let saving=Promise.resolve()
+  input.oninput=()=>{const value=input.value;c.draft=value;saving=saving.then(()=>post('draft',c.id,value)).catch(e=>toast(e.message))}
+  input.flush=()=>saving
+ }else input.value=c.title
+ let send=button(reply?'送出至原對話':'儲存名稱',async()=>{
+  if(!input.value.trim())return
+  if(reply){await input.flush();await post('draft',c.id,input.value)}
+  await submit(c,k,input.value)
+ },'primary')
+ body.append(input,send)
+ if(reply&&!data.online){send.disabled=true;body.append(node('p','原生同步未連線，目前只儲存草稿。','warn'))}
+ input.focus();input.scrollIntoView({block:'center'})
+}
+function projects(cards){
+ modal('移至雲端專案 · '+cards.length+' 篇')
+ for(const p of data.projects)body.append(button(p.label,()=>batch(cards,'project',p.projectId)))
+}
+async function batch(cards,action,value=''){
+ let n=0
+ try{for(const c of cards){await post(action,c.id,value);n++}}
+ finally{selection=null;dlg.close();await refresh(true);remember();toast(data.local?'已在本機標為看完 '+n+' 篇':'已排入 '+n+' 篇，請查看待同步')}
+}
+$('#batch').onclick=()=>{
+ if(!selection){selection=new Set();render();return}
+ const cards=list.filter(c=>selection.has(c.id)&&!c.job)
+ modal('已選 '+cards.length+' 篇')
+ body.append(button('選取本頁',()=>{slots.forEach(c=>selection.add(c.id));dlg.close();render()}),button('結束選取',()=>{selection=null;dlg.close();render()}))
+ if(cards.length&&tab==='inbox'){
+  body.append(button('全部標為看完',()=>batch(cards,'done')))
+  if(!data.local&&cards.every(c=>c.loaded))body.append(button('全部移至專案',()=>projects(cards)))
+ }
+}
+function page(d){offset=Math.max(0,offset+d*limit);slots=[];focus=0;main.replaceChildren();render();remember()}
+$('#prev').onclick=()=>page(-1);$('#next').onclick=()=>page(1)
+fields.forEach(k=>$('#'+k).oninput=reset)
+let resizeFrame
+window.onresize=()=>{cancelAnimationFrame(resizeFrame);resizeFrame=requestAnimationFrame(render)}
+$('#undo').onclick=async()=>{
+ let j=data.history.find(j=>j.status==='queued'||(j.status==='ok'&&!j.undo&&['done','pin','unpin','project','rename'].includes(j.action)&&!data.history.some(x=>x.undo===j.seq&&x.status!=='cancelled')))
+ if(!j)return toast('沒有可復原的操作')
+ const c=data.cards.find(c=>c.id===j.id)
+ if(!c)return
+ modal('復原 '+verbs[j.action]);body.append(node('p',c.title),button('確認復原',()=>j.status==='queued'?submit(c,'cancel',String(j.seq)):submit(c,'undo','',j.seq),'primary'))
+}
+function report(){
+ if(data.local){modal('本機清單');body.append(node('p','共 '+data.cards.length+' 篇。看完與復原只影響本機資料。'));return}
+ modal('同步與來源盤點')
+ const s=data.stats
+ const loaded=data.cards.filter(c=>c.loaded),waiting=data.cards.length-loaded.length
+ const number=which=>loaded.filter(c=>matchesContent(c,which)).length
+ for(const t of [
+  '原始清單 '+date(s.start)+' 至 '+date(s.end)+'（臺北）。'+(s.refreshAt?'另已更新至 '+date(s.refreshAt/1000)+'，截止後新增 '+s.newCount+' 筆。':''),
+  s.intake+(s.retryAt?'，最快於 '+date(s.retryAt/1000)+' 再試。':'。')+' 未下載的對話會先顯示標題。',
+  '已掃描 '+s.pages+' 頁，共 '+s.count+' 筆，去重後 '+s.unique+' 筆。'+(s.complete?'已到來源末頁。':s.boundary?'已跨過年初一。':'來源尚未掃完。'),
+  '原始期間內 '+s.period+' 筆。專案 '+s.project+'、已看完 '+s.done+'，其中 '+s.both+' 筆重疊。候選 '+s.candidates+'，最後一輪在區間前 '+s.outside+'。'+(s.excluded?'目前已另在分區整理 '+s.excluded+' 筆。':''),
+  '清單內已取得 '+loaded.length+'，尚待取得 '+waiting+'。其中 Chat '+loaded.filter(c=>!c.work).length+'，Work '+loaded.filter(c=>c.work).length+'。',
+  'Chat 和 Work 皆為 ChatGPT 雲端對話，依原生清單的 isWork 欄位區分。這裡不含本機 Codex 專案。',
+  '沒有文字回答 '+number('unanswered')+'，僅附件提問 '+number('files')+'，仍有截斷 '+number('cut')+'。僅保留最後一輪，缺答時不挪用上一輪的回答。',
+  s.variantError?'本機對照檔無法讀取。已保留目前版本，請重新核對匯出檔。':'有 '+number('compare')+' 筆同一輪的兩個版本可比對。展開後可切換原生與官方匯出版，文字差異可能來自引文、格式或內文。',
+  data.online?'已連接 Codex 原生操作。':'按右上角「同步」即可寫回操作並取得新對話。等待時請保持 Codex 桌面版開啟。若未接手，請在拾頁專案對話輸入「執行拾頁網頁同步」。'
+ ])body.append(node('p',t))
+ if($('#syncNote').textContent)body.append(node('p',$('#syncNote').title))
+ if(syncPhase==='waiting'||syncPhase==='expired'||syncPhase==='failed'){
+  body.append(node('p','如果桌面對話沒有自動接手，可複製指令貼到拾頁的 Codex 對話。接手後的 15 分鐘內，每次按同步都會直接處理。'))
+  body.append(button('複製同步指令',async()=>{
+   await navigator.clipboard.writeText('請依本專案 README 的「網頁同步」，啟動拾頁按鍵接收 15 分鐘，處理目前仍有效的請求。')
+   toast('已複製，請貼至拾頁的 Codex 對話')
+  }))
+ }
+ if(waiting)body.append(button(data.paused?'解除暫停':'暫停內容取得',async()=>{await post('pause',null,!data.paused);await refresh(true);report()}))
+ body.append(node('h3','最近操作'))
+ for(const j of data.history.slice(0,15))body.append(node('div',verbs[j.action]+' · '+j.status+'　'+(data.cards.find(c=>c.id===j.id)?.title||'')+' '+j.note))
+}
+$('#report').onclick=report
+$('#help').onclick=()=>{
+ modal('拾頁 · 快捷操作')
+ if(data.local){body.append(node('p','方向鍵切換，空白鍵專讀，Esc 返回。D 看完，⌘Z 復原。這份清單只存在本機。'));return}
+ for(let t of ['方向鍵選取，空白鍵展開，Esc 返回。','D 看完　P 釘選或取消　M 移至專案　R 回覆　⌘Z 復原','請在 Chrome 的拾頁分頁上按住 ⌘ 點「在 Chrome 開啟」，或用滑鼠中鍵。開啟時會一併標為看完。一般單擊只提示操作方式，不會標記。','只閱讀會留在待整理。看完移入「已看完2」，不會封存。','原生操作離線時可以分類、改名、存草稿。排隊不代表已完成，請查看待同步。','內容採最後一輪原文，長文可捲動。點選標題或內文展開。'])body.append(node('p',t))
+}
+document.onkeydown=e=>{
+ if(dlg.open||e.isComposing||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||!data)return
+ const c=slots[focus],k=e.key.toLowerCase()
+ if(e.metaKey&&k==='z'){e.preventDefault();$('#undo').click();return}
+ if(!c||e.metaKey||e.ctrlKey||e.altKey||e.repeat)return
+ if(k.startsWith('arrow')){
+  e.preventDefault()
+  const el=main.querySelector('[data-index="'+focus+'"]'),lane=el.parentElement
+  let target=k==='arrowup'?el.previousElementSibling:k==='arrowdown'?el.nextElementSibling:null
+  if(k==='arrowright'||k==='arrowleft'){
+   const side=k==='arrowright'?lane.nextElementSibling:lane.previousElementSibling
+   const dist=x=>Math.abs(x.offsetTop-side.scrollTop-Math.max(0,el.offsetTop-lane.scrollTop))
+   if(side)target=[...side.children].sort((a,b)=>dist(a)-dist(b))[0]
+  }
+  if(target){select(Number(target.dataset.index));target.scrollIntoView({block:'start'})}
+  return
+ }
+ if(k===' '){e.preventDefault();detail(c);return}
+ const action={d:'done',p:c.state==='later'?'unpin':'pin',m:'project',r:'reply'}[k]
+ if(action&&(!data.local||k==='d')&&!c.job&&tab==='inbox'&&(c.loaded||k==='d')){e.preventDefault();operate(c,action)}
+}
+await refresh()
+setInterval(()=>{if(!document.hidden&&!dlg.open)refresh()},5000)
+
+const syncButton=$('#sync'),syncNote=$('#syncNote')
+let syncPhase='',checking=false
+async function syncStatus(start=false){
+ if(data?.local||checking&&!start)return
+ if(start&&syncButton.disabled)return
+ checking=true
+ if(start)syncButton.disabled=true
+ try{
+  const r=await request('/sync',start?{}:undefined)
+  if(r.demo){syncButton.disabled=true;syncButton.textContent='範例模式';syncButton.title='不會寫入雲端';return}
+  const phases={idle:'',waiting:'等待 Codex 接手',writing:'正在寫回 Codex',fetching:'正在取得新對話',
+   done:'同步完成',partial:'部分完成，請查看盤點',expired:'Codex 未接手，請查看盤點',failed:'同步中斷，請查看盤點'}
+  const active=['waiting','writing','fetching'].includes(r.phase)
+  syncButton.disabled=active
+  syncButton.textContent=active?'同步中…':r.listening?'● 同步':'↻ 同步'
+  const counts='寫回 '+(r.written||0)+' · 新增 '+(r.added||0)+' · 更新 '+(r.updated||0)
+  const failed=data?.cards.filter(c=>['unknown','error'].includes(c.job?.status)).length
+  const review=failed?' · 未確認 '+failed:''
+  const desc=(r.manual&&r.phase==='waiting'&&!r.listening?'請在 Codex 接手 · 查看盤點':phases[r.phase]||'')+(['done','partial'].includes(r.phase)?' · '+counts+review:'')
+  syncNote.textContent=desc
+  syncButton.title=r.listening?'Codex 已連線，按下即可寫回操作並取得新對話':'寫回待同步操作並取得新對話'
+  syncNote.title=r.at?date(r.at/1000)+'　'+desc:''
+  syncNote.hidden=!desc
+  if(syncPhase&&syncPhase!==r.phase&&!active){await refresh(true);toast(desc)}
+  syncPhase=r.phase
+ }catch(e){syncButton.disabled=false;if(start)toast(e.message)}
+ finally{checking=false}
+}
+syncButton.onclick=()=>syncStatus(true)
+syncNote.onclick=report
+await syncStatus()
+setInterval(()=>{if(!document.hidden)syncStatus()},3000)

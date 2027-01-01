@@ -1,0 +1,76 @@
+# ChatGPT Conversation Inbox · 拾頁
+
+A local inbox for unfinished ChatGPT conversations. Read the last question and answer side by side across chats, mark one as done, and keep your place in the others.
+
+[繁體中文](#用拾頁整理對話) · [Codex 桌面整合](docs/codex.md)
+
+If you keep tabs open so you remember to follow up, try reviewing the last exchange from each chat instead. The reader uses a loopback web server and SQLite. The interface is in Traditional Chinese.
+
+### Try it with sample data
+
+With Node.js 24 or newer, run these commands and open [the local reader](http://127.0.0.1:8798/).
+
+```sh
+git clone https://github.com/29988122/chatgpt-conversation-inbox.git
+cd chatgpt-conversation-inbox
+node demo.mjs
+```
+
+Scroll the middle column, then click **看完** in the left column. The next chat takes its place without moving the other two. The demo has five fictional conversations. Changes are temporary. Press Ctrl+C to stop.
+
+### Read your own export
+
+Keep your export outside the checkout. Use Python 3.10+ and Node.js 24+. No package installation, account login or API key is required for offline reading.
+
+```sh
+python3 -B offline.py "/path/to/your/export.zip"
+```
+
+Open [127.0.0.1:8798](http://127.0.0.1:8798/). Stop the demo first if it is using the same port. After the first import, reopen the saved library with `python3 -B offline.py`. For another export, choose a new folder with `--folder "$HOME/inbox-second"`. The importer refuses to overwrite an existing library.
+
+| Mode | Where the data comes from | What “done” does |
+| --- | --- | --- |
+| Demo | Fictional conversations | Simulates a queue in a temporary folder |
+| Offline | Your export ZIP or conversations JSON | Updates only the local library |
+| Optional Codex integration | Supported desktop tools on macOS | Queues a move to a sidebar section and verifies it after sync |
+
+The importer follows the active branch, keeps the last visible question and its answer, and skips records explicitly flagged as archived or assigned to a project. Exports without project or sidebar metadata cannot reproduce the desktop filters. Attachments are counted, not extracted. This reader is for triage, not for restoring a full transcript.
+
+**Privacy.** The offline library lives in `~/.chatgpt-conversation-inbox` and contains readable text. The optional desktop integration has its own folder in `~/Library/Application Support/ChatInbox`. Protect both like the export itself. Keep the server on loopback. Do not share exports, SQLite files, desktop settings or real screenshots in issues. Cloud operations require separate setup and can change your account.
+
+## 用拾頁整理對話
+
+開了一整排 ChatGPT 分頁，隔天卻想不起來哪一篇還要處理？拾頁把每篇最後一問一答排在一起，讓你直接讀完、決定下一步。
+
+- **三欄連讀**　一般筆電並排三篇，視窗較窄時自動改成兩欄或單欄。想一次瀏覽更多篇，也能切換六格、九格或十二格。
+- **原位補篇**　點「看完」後，下一篇補進空位。點「專讀」看長文，按 Esc 回到原位置。
+- **快速找回**　搜尋標題、問題或回答，可切換新到舊與舊到新。表格、引用、編號步驟和程式碼分開呈現。
+- **離線整理**　用上方的 `offline.py` 匯入自己的檔案。看完、復原只作用於本機。若匯出檔缺少分區或專案資訊，離線清單可能與雲端不同。
+
+| 快捷鍵 | 作用 |
+| --- | --- |
+| ← / → | 切換對話 |
+| 空白鍵 / Esc | 專讀 / 返回 |
+| D | 看完 |
+| ⌘Z | 復原 |
+| P / M / R | 桌面整合模式的釘選、移至專案、回覆 |
+
+## 選用的 Codex 桌面整合
+
+這是獨立社群專案。桌面模式需要 macOS、已登入的 Codex 桌面版，以及能列出和讀取 ChatGPT 對話的原生工具。工具可用性依環境而異。沒有這些工具時，請使用離線模式。
+
+首次設定請看[桌面整合說明](docs/codex.md)。原生模式提供待整理、待同步、已處理三個分頁。按「看完」針對整篇對話，之後有新回覆也維持這項決定。使用 Chrome 的 ⌘ 點擊或中鍵開啟原對話時，也會排入看完。同步會實際改動雲端分類，回覆一旦送出就不能復原。
+
+### 網頁同步
+
+桌面操作者請依[一次性請求流程](docs/codex.md#網頁同步)核對請求 ID。只處理本次明確提交的操作。遇到限流或結果不明時停止，勿重送。
+
+## Tests
+
+Use a macOS shell with Node.js 24, Python 3.10+ and zsh. Tests use temporary libraries and simulated desktop tools.
+
+```sh
+set -e
+for file in test.mjs *-test.mjs; do node "$file"; done
+for file in *_test.py; do python3 -B "$file"; done
+```

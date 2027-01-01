@@ -1,0 +1,70 @@
+import {root} from './candidates.mjs'
+import {requestSync,status,listening} from './web-sync.mjs'
+import http from 'node:http'
+import fs from 'node:fs'
+import {randomUUID} from 'node:crypto'
+import {snapshot,act,stateStamp,alternateAnswer} from './store.mjs'
+const port=Number(process.env.PORT||8797),host='127.0.0.1:'+port,token=randomUUID()
+const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/reading.mjs':['reading.mjs','text/javascript'],'/style.css':['style.css','text/css']}
+let state,metadata,stamp,cached,delta
+function sameCard(a,b){
+ return Object.keys(a).every(k=>a[k]===b[k]||(k==='job'&&JSON.stringify(a[k])===JSON.stringify(b[k])))
+}
+function updateState(){
+ const version=stateStamp()
+ if(state&&stamp===version)return
+ const {cards,...info}=snapshot(),meta=JSON.stringify(info)
+ // An external writer may have committed during the read. Recheck on the next request.
+ stamp=stateStamp()===version?version:null
+ const stable=state&&cards.length===state.cards.length&&cards.every((c,i)=>c.id===state.cards[i].id)
+ const changes=stable?cards.filter((c,i)=>!sameCard(c,state.cards[i])):null
+ if(stable&&!changes.length&&metadata===meta)return
+ const rev=randomUUID()
+ delta=stable?{...info,base:state.rev,rev,changes}:null
+ state={...info,cards,rev}
+ metadata=meta
+ cached=null
+}
+http.createServer(async(req,res)=>{
+ res.setHeader('Cache-Control','no-store')
+ res.setHeader('Content-Security-Policy',"default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+ res.setHeader('X-Content-Type-Options','nosniff')
+ const end=(code,v)=>{res.statusCode=code;res.end(v)}
+ if(req.headers.host!==host||req.headers.origin&&req.headers.origin!=='http://'+host||req.headers['sec-fetch-site']==='cross-site')return end(403)
+ try{
+  let url=new URL(req.url,'http://'+host)
+  if(req.method==='GET'&&Object.hasOwn(files,url.pathname)){
+   let [name,type]=files[url.pathname]
+   res.setHeader('Content-Type',type+'; charset=utf-8')
+   return end(200,fs.readFileSync(new URL(name,import.meta.url),'utf8').replace('INBOX_NONCE',token))
+  }
+  if(req.url==='/favicon.ico')return end(204)
+  if(req.headers['x-inbox']!==token)return end(403)
+  res.setHeader('Content-Type','application/json')
+  if(req.method==='GET'&&url.pathname==='/state'){
+   updateState()
+   const rev=url.searchParams.get('rev')
+   if(rev===state.rev)return end(204)
+   if(delta&&url.searchParams.get('changes')==='1'&&rev===delta.base)return end(200,JSON.stringify(delta))
+   cached??=JSON.stringify(state)
+   return end(200,cached)
+  }
+  if(req.method==='GET'&&url.pathname==='/alternate'){
+   const answer=alternateAnswer(url.searchParams.get('id'))
+   return answer?end(200,JSON.stringify({answer})):end(404,JSON.stringify({error:'查無同一輪的匯出版本，請重整清單'}))
+  }
+  if(req.url==='/sync'&&['GET','POST'].includes(req.method)){
+   if(process.env.INBOX_DEMO==='1')return end(200,JSON.stringify({phase:'idle',demo:true}))
+   if(fs.statSync(root+'/offline',{throwIfNoEntry:false})?.isFile())return end(403)
+   const {id,...result}=req.method==='GET'?status():requestSync()
+   return end(200,JSON.stringify({...result,listening:listening()}))
+  }
+  if(req.method==='POST'&&req.url==='/action'){
+   let body='';req.setEncoding('utf8')
+   for await(let chunk of req){body+=chunk;if(body.length>200000)return end(413)}
+   const input=JSON.parse(body)
+   let seq=act(input);return end(200,JSON.stringify({seq}))
+  }
+  end(404)
+ }catch(e){end(400,JSON.stringify({error:e.message}))}
+}).listen(port,'127.0.0.1',()=>console.log('http://'+host))
