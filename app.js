@@ -35,7 +35,18 @@ let data,tab='inbox',slots=[],offset=0,focus=0,list=[],limit=9,selection=null,re
 const date=t=>new Date((t+28800)*1000).toISOString().slice(0,16).replace('T',' ')
 function node(tag,text,cls){const el=document.createElement(tag);if(cls)el.className=cls;if(text!=null)el.textContent=text;return el}
 function button(txt,fn,cls){const b=node('button',txt,cls);b.onclick=e=>{e.stopPropagation();Promise.resolve(fn()).catch(err=>toast(err.message))};return b}
-function toast(msg){let el=$('#toast');(dlg.open?dlg:document.body).append(el);el.hidden=false;el.textContent=msg;clearTimeout(timer);timer=setTimeout(()=>el.hidden=true,4200)}
+function clearToast(){
+ clearTimeout(timer)
+ for(const el of [$('#toast'),$('#dialogToast')]){el.textContent='';el.removeAttribute('title')}
+}
+function toast(msg){
+ clearToast()
+ const el=dlg.open?$('#dialogToast'):$('#toast')
+ el.textContent=msg
+ el.title=msg
+ timer=setTimeout(clearToast,4200)
+}
+dlg.addEventListener('close',()=>{if($('#dialogToast').textContent)clearToast()})
 function modal(title){$('.heading strong').textContent=title;body.replaceChildren();if(!dlg.open)dlg.showModal();dlg.scrollTop=0}
 $('#close').onclick=()=>dlg.close()
 async function request(url,payload){
@@ -125,8 +136,7 @@ function render(preserve=false){
  list=data.cards.map(c=>held.has(c.id)?held.get(c.id):c).filter(c=>c&&group(c)===tab&&matches(c))
  if(held.size)list.sort((a,b)=>b.time-a.time||a.id.localeCompare(b.id))
  if($('#order').value==='asc')list.reverse()
- const capacity=main.clientWidth>=1230?3:main.clientWidth>=820?2:1
- limit=Number($('#size').value)||capacity
+ limit=Number($('#size').value)||(main.clientWidth>=1230?3:main.clientWidth>=820?2:1)
  const pageState=currentPage(list,limit,offset)
  const previous=offset===pageState.offset?slots:[]
  offset=pageState.offset
@@ -137,24 +147,16 @@ function render(preserve=false){
  // A background arrival may change the counters, but it must not tear
  // down any unchanged article, text selection or focused action.
  if(preserve===true&&slots.length&&previous.length===slots.length&&slots.every((c,i)=>c===previous[i]))return
- main.classList.toggle('multi',slots.length>capacity)
- const cols=Math.min(slots.length,capacity,[6,9].includes(limit)?3:4)
+ const cols=Math.min(slots.length,limit===12?4:3)
+ main.classList.toggle('multi',slots.length>cols)
  focus=Math.max(0,Math.min(focus,slots.length-1))
  const scroll=new Map([...main.querySelectorAll('article')].map(el=>[el.dataset.id,el.querySelector('.read').scrollTop]))
- const anchors=new Map()
- for(const lane of main.children){
-  if(!lane.scrollTop)continue
-  for(const el of lane.children){
-   const top=el.offsetTop-lane.scrollTop
-   if(top+el.offsetHeight>0&&top<lane.clientHeight)anchors.set(el.dataset.id,top)
-  }
- }
  main.replaceChildren()
  if(cols){
-  layout(cols,anchors)
+  layout(cols)
   for(const el of main.querySelectorAll('article')){
    const read=el.querySelector('.read')
-   if(slots.length<=capacity&&read.scrollHeight<=read.clientHeight){
+   if(slots.length<=cols&&read.scrollHeight<=read.clientHeight){
     read.classList.add('fit')
     if(read.scrollHeight>read.clientHeight)read.classList.remove('fit')
    }
@@ -217,25 +219,15 @@ function rich(text){
  }
  return el
 }
-// Measure once at the actual column width, then place each next card at the
-// highest free position. Each column has one scrollbar, even for long answers.
-function layout(cols,anchors){
+// Fill rows in order. A long answer scrolls inside its own cell.
+function layout(cols){
  const lanes=Array.from({length:cols},()=>node('div',null,'lane'))
- main.append(...lanes)
- const cards=slots.map(card)
- lanes[0].append(...cards)
- const heights=cards.map(el=>el.offsetHeight)
- const bottom=lanes.map(()=>0)
- cards.forEach((el,i)=>{
-  const col=cards.length===cols?i:bottom.indexOf(Math.min(...bottom))
+ slots.forEach((c,i)=>{
+  const el=card(c,i)
   el.dataset.index=i
-  lanes[col].append(el)
-  bottom[col]+=heights[i]+8
+  lanes[i%cols].append(el)
  })
- for(const lane of lanes){
-  const anchor=[...lane.children].find(el=>anchors.has(el.dataset.id))
-  if(anchor)lane.scrollTop=anchor.offsetTop-anchors.get(anchor.dataset.id)
- }
+ main.append(...lanes)
 }
 function select(i){
  focus=i
@@ -426,13 +418,13 @@ let batching=false
 async function batch(cards,action,value=''){
  if(batching)return
  batching=true
- let n=0
+ let n=0,message
  try{
   for(const b of body.querySelectorAll('button'))b.disabled=true
   for(const c of cards){await post(action,c.id,value,undefined,c.basis);n++}
-  toast(data.local?'已在本機標為看完 '+n+' 篇':action==='project'&&!data.demo?'已請 Codex 處理 '+n+' 篇，確認結果請見盤點':'已排入 '+n+' 篇，請查看待同步')
- }catch(e){toast('已提交 '+n+' / '+cards.length+' 篇，已停止。'+e.message)}
- finally{batching=false;selection=null;dlg.close();document.body.append($('#toast'));await refresh(true);remember();syncStatus()}
+  message=data.local?'已在本機標為看完 '+n+' 篇':action==='project'&&!data.demo?'已請 Codex 處理 '+n+' 篇，確認結果請見盤點':'已排入 '+n+' 篇，請查看待同步'
+ }catch(e){message='已提交 '+n+' / '+cards.length+' 篇，已停止。'+e.message}
+ finally{batching=false;selection=null;dlg.close();toast(message);await refresh(true);remember();syncStatus()}
 }
 $('#batch').onclick=()=>{
  if(!selection){selection=new Set();render();return}

@@ -14,11 +14,15 @@
  <button id="sync" class="sync">↻ 同步</button>
 </header>
 <main></main>
-<footer><button id="batch">選取</button><button id="incoming" hidden></button><button id="report"></button><button id="help">說明</button>
-<div class="gap"></div><button id="syncNote" aria-live="polite" hidden></button>
-<span class="hint">← → 切換對話　 空白鍵 專讀　 D 看完</span>
-<div class="gap"></div><button id="prev">‹ 上一頁</button><span id="range"></span><button id="next">下一頁 ›</button></footer>
-<dialog><div class="heading"><strong></strong><button id="close" aria-label="關閉">✕</button></div><div id="body"></div></dialog>
-<div id="toast" role="status" hidden></div>
+<footer>
+ <div class="footer-tools"><button id="batch">選取</button><button id="incoming" hidden></button><button id="report"></button><button id="help">說明</button></div>
+ <div class="feedback">
+  <span id="toast" class="notice" role="status" aria-atomic="true"></span>
+  <button id="syncNote" aria-live="polite" hidden></button>
+  <span class="hint">← → 切換對話　 空白鍵 專讀　 D 看完</span>
+ </div>
+ <div class="pagination"><button id="prev">‹ 上一頁</button><span id="range"></span><button id="next">下一頁 ›</button></div>
+</footer>
+<dialog><div class="heading"><strong></strong><span id="dialogToast" class="notice" role="status" aria-atomic="true"></span><button id="close" aria-label="關閉">✕</button></div><div id="body"></div></dialog>
 <script src="/app.js" type="module"></script>
 </html>
