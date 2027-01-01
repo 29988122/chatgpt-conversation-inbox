@@ -469,12 +469,12 @@ function report(){
  else if(updates&&!data.demo){
   body.append(node('h3','自動更新新對話'))
   const last=updates.lastAt?'上次檢查 '+date(updates.lastAt/1000)+'。':'尚未完成首次檢查。'
-  const reason={desktop:'尚未設定桌面連線。',failed:'桌面未接收。',expired:'桌面接手逾時。',auth:'請檢查登入與權限。',unavailable:'來源暫時無法使用。',invalid:'清單或分區未通過核對。',pagination:'分頁順序異常，已保留原清單。',no_progress:'無法核對來源對話。',cooldown:'已依限流要求暫停。'}[updates.reason]
+  const reason={desktop:'等待 Codex 按鍵接收器連線。',failed:'桌面未接收。',expired:'桌面接手逾時。',auth:'請檢查登入與權限。',unavailable:'來源暫時無法使用。',invalid:'清單或分區未通過核對。',pagination:'分頁順序異常，已保留原清單。',no_progress:'無法核對來源對話。',cooldown:'已依限流要求暫停。'}[updates.reason]
   const plan=updates.disabled?'自動更新已關閉。':data.paused?'已暫停內容取得。':updates.active?'背景檢查中。':
    (reason||'')+(updates.reason==='desktop'?'':updates.nextAt>Date.now()?'最快 '+date(updates.nextAt/1000)+' 再檢查。':'回到清單後會檢查新對話。')
   const result=updates.added||updates.updated||updates.skipped?' 這批新增 '+updates.added+' 篇，更新 '+updates.updated+' 篇。'+(updates.skipped?' 略過 '+updates.skipped+' 篇不符條件或沒有可讀內容的對話。':''):''
   body.append(node('p',last+plan+result+(updates.pending?' 尚有 '+updates.pending+' 篇等候讀取。':'')),
-   node('p','開啟或返回頁面時檢查，頁面可見時每 15 分鐘更新。只讀新對話和變更的最後一輪，不提交待同步項目。桌面接手可能使用 Codex 額度。'),
+   node('p','只在 Codex 按鍵接收器已啟動、頁面可見時，每 15 分鐘檢查新對話。不傳送接手訊息，也不提交待同步項目。'),
    button(updates.disabled?'啟用自動更新':'暫停自動更新',async()=>{
     updates=await request(updates.disabled?'/updates/enable':'/updates/disable',{})
     report()
@@ -548,7 +548,7 @@ async function checkUpdates(){
 function updateNote(u){
  if(u?.reason==='checkpoint')return '自動更新已暫停 · 查看盤點'
  if(!u||u.disabled)return ''
- if(u.reason==='desktop')return '自動更新未連線 · 查看盤點'
+ if(u.reason==='desktop')return ''
  if(u.active)return u.phase==='fetching'?'正在讀取新對話':'正在檢查新對話'
  if(u.phase==='failed'||u.phase==='expired')return '自動更新暫停 · 稍後再試'
  if(u.pending)return '待取得 '+u.pending+' 篇新對話'

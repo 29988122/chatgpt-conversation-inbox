@@ -5,7 +5,6 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import {randomUUID} from 'node:crypto'
-import {setImmediate as flush} from 'node:timers/promises'
 import {readState,holdIncoming} from './reading.mjs'
 const root=process.env.INBOX_HOME=fs.mkdtempSync(path.join(os.tmpdir(),'inbox-updates-'))
 const file=f=>path.join(root,f)
@@ -17,7 +16,7 @@ try{
  const {rows,tools,writes,sections}=directFixture(12)
  const {read,end}=await import('./candidates.mjs')
  const {snapshot,act,queueInfo}=await import('./store.mjs')
- const {requestUpdate,setUpdates,updateStatus,wakeUpdate}=await import('./updates.mjs')
+ const {requestUpdate,setUpdates,updateStatus}=await import('./updates.mjs')
  const {interval,spacing,checkpoint,save}=await import('./update-state.mjs')
  const {advanceUpdate}=await import('./update-control.mjs')
  const {submitDirect}=await import('./immediate.mjs')
@@ -61,7 +60,14 @@ try{
      {type:'agentMessage',text:'Answer '+t.updatedAt+' 429 text is not an error'}]}]}}
   }
  }
- const trigger=()=>requestUpdate(id=>dispatches.push(id))
+ const {key}=listen('listen')
+ const trigger=()=>{
+  fs.utimesSync(file('web-listener'),new Date(now),new Date(now))
+  const result=requestUpdate()
+  const id=checkpoint().id
+  if(id&&!dispatches.includes(id))dispatches.push(id)
+  return result
+ }
  const control=input=>{
   const result=advanceUpdate(input)
   if(result.wait){
@@ -240,39 +246,25 @@ try{
  assert.equal(dispatches.length,draftCount)
  console.log('PASS hidden tab, abandoned ticket, pause, auth backoff, demo and offline no-op')
 
- const {key}=listen('listen')
- fs.utimesSync(file('web-listener'),new Date(now),new Date(now))
+ fs.writeFileSync(file('desktop.json'),JSON.stringify({thread:randomUUID(),project:process.cwd(),cli:process.execPath}))
  trigger()
  const ticket=checkpoint().id
  assert(ticket)
- assert.equal(dispatches.length,draftCount)
  assert.equal(listen('tick',key).updates,ticket)
  listen('close',key)
- trigger();trigger()
- assert.equal(dispatches.length,draftCount+1)
- assert.equal(dispatches.at(-1),ticket)
- const cfg={thread:randomUUID(),project:process.cwd(),cli:process.execPath}
- fs.writeFileSync(file('desktop.json'),JSON.stringify(cfg))
- let launched=0
- await wakeUpdate(ticket,{run:async(bin,args)=>{
-  assert.equal(bin,process.execPath)
-  assert.deepEqual(args.slice(0,4),['queue','--thread',cfg.thread,'--message'])
-  assert(args[4].includes(ticket)&&args[4].includes('updates'))
-  assert(!args[4].includes(a.id)&&!args[4].includes(a.title)&&!args[4].includes('protected'))
-  return {stdout:'Queued message '+randomUUID()+' for thread '+cfg.thread+'.'}
- },launch:async(url,background)=>{
-  launched++
-  assert.equal(url,'codex://threads/wake/'+cfg.thread)
-  assert(background)
- }})
- assert.equal(launched,1)
+ requestUpdate()
+ assert.equal(checkpoint().id,ticket)
+ assert(!checkpoint().dispatched)
+ const resumed=listen('listen')
+ assert.equal(listen('tick',resumed.key).updates,ticket)
  assert.equal((await receive(ticket)).status,'complete')
+ listen('close',resumed.key)
  now=updateStatus().nextAt+1
- requestUpdate(async()=>{throw Error('transport offline')})
- await flush()
- assert.equal(updateStatus().phase,'failed')
+ for(let i=0;i<12;i++)assert.equal(requestUpdate().reason,'desktop')
+ assert(!checkpoint().id)
  assert.equal(queueInfo().remaining,8)
- console.log('PASS listener and CLI handoff use only the one-time ID, delivery failure cools down without changing old jobs')
+ const active=listen('listen')
+ console.log('PASS automatic checks wait silently when disconnected and resume via the active listener only')
 
  const backlog=due()
  const fresh=Array.from({length:5},(_,i)=>newThread(20+i))
@@ -319,6 +311,7 @@ try{
  console.log('PASS four-page checkpoint resumes at the next cursor, corrupt pagination never replaces the existing feed')
  fs.writeFileSync(file('updates.json'),'{')
  assert.equal(updateStatus().reason,'checkpoint')
+ listen('close',active.key)
  const fallback=listen('listen')
  assert.deepEqual(listen('tick',fallback.key),{})
  listen('close',fallback.key)

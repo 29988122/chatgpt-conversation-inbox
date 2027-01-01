@@ -36,7 +36,7 @@ Open [127.0.0.1:8798](http://127.0.0.1:8798/). Stop the demo first if it is usin
 
 The importer follows the active branch, keeps the last visible question and its answer, and skips records explicitly flagged as archived or assigned to a project. Exports without project or sidebar metadata cannot reproduce the desktop filters. Attachments are counted, not extracted. This reader is for triage, not for restoring a full transcript.
 
-**Desktop refresh.** In desktop mode, a visible reader checks for recent chats on open and every 15 minutes when due. Tabs share one checkpoint. The check only reads changed conversations and never submits pending actions. It can wake your configured project thread and use Codex quota. To pause, open **盤點** and choose **暫停自動更新**.
+**Desktop refresh.** In desktop mode, a visible reader checks for recent chats on open and every 15 minutes when due. Tabs share one checkpoint. The check only reads changed conversations and never submits pending actions. It requires an active desktop listener and never queues a wake-up message. To pause, open **盤點** and choose **暫停自動更新**.
 
 **Privacy.** The offline library lives in `~/.chatgpt-conversation-inbox` and contains readable text. The optional desktop integration has its own folder in `~/Library/Application Support/ChatInbox`. Protect both like the export itself. Keep the server on loopback. Do not share exports, SQLite files, desktop settings or real screenshots in issues. Cloud operations require separate setup and can change your account.
 
@@ -78,11 +78,11 @@ The importer follows the active branch, keeps the last visible question and its 
 
 ### 自動增量更新
 
-在桌面整合模式中打開拾頁，畫面可見時會檢查新對話，之後預設每 15 分鐘檢查一次。剛同步過、同時開好幾個分頁或切回上一頁時，會共用上次進度。關閉或隱藏所有分頁後不會啟動下一批。從「盤點」可以查看時間、進度及暫停或恢復自動更新。
+在 Codex 按鍵接收器運作時打開拾頁，畫面可見時會檢查新對話，之後預設每 15 分鐘檢查一次。剛同步過、同時開好幾個分頁或切回上一頁時，會共用上次進度。關閉或隱藏所有分頁後不會啟動下一批。從「盤點」可以查看時間、進度及暫停或恢復自動更新。
 
 只讀取新對話與有變更的最後一輪。舊的待同步操作不會因此送出。你正在閱讀時，點「查看更新」才會回到最新內容。即時操作與手動同步有優先權。遇到限流，會遵守服務要求的等待時間，至少等 30 分鐘。
 
-請讓已登入的桌面保持開啟。每批可能在設定的專案對話留下含一次性請求 ID 的接手訊息，也可能使用 Codex 額度。離線匯出與範例模式不啟用此功能。
+自動更新只交給已連線的接收器，不會喚醒專案對話或傳送接手訊息。接收器結束後會等待下次連線。單獨開著 Codex 不會啟動接收器。按「同步」或執行即時操作仍可能發出接手訊息、使用 Codex 額度。離線匯出與範例模式不啟用此功能。
 
 收到「拾頁自動增量更新」時，在本專案的 functions.exec 讀取 `runner.js`，只用 `updates` 模式和該次 ID。依[唯讀接手流程](docs/codex.md#自動增量更新)等候完成。不要啟動網頁同步或執行待辦操作。
 

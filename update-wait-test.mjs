@@ -22,8 +22,10 @@ try{
  rows.unshift(newer)
  const id=rows[2].id
  act({action:'done',id:rows[3].id})
- let batch
- requestUpdate(x=>{batch=x})
+ const {listen}=await import('./web-sync.mjs')
+ const {key}=listen('listen')
+ requestUpdate()
+ let batch=listen('tick',key).updates
  const run=eval(fs.readFileSync('runner.js','utf8'))
  const result=await run(tools,'updates',{id:batch})
  assert.equal(result.status,'complete')
@@ -32,7 +34,8 @@ try{
  assert.equal(snapshot().history[0].status,'queued')
  const before=snapshot().cards.find(c=>c.id===id)
  save({...checkpoint(),nextAt:0,todo:[{...newer,id:randomUUID()}]})
- requestUpdate(x=>{batch=x})
+ requestUpdate()
+ batch=listen('tick',key).updates
  const {owner}=advanceUpdate({id:batch,op:'begin'})
  assert(owner)
  const worker=spawn(process.execPath,['update-control.mjs'],{stdio:['pipe','pipe','inherit']})
