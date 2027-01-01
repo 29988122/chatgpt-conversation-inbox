@@ -7,7 +7,8 @@ async (tools,{minutes=15,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now
   return r.output.trim()
  }
  const worker=eval(await sh('cat web-worker.js'))
- const tick=async (op,key='')=>JSON.parse(await sh('node web-sync.mjs '+op+' '+key))
+ const direct=eval(await sh('cat instant-worker.js'))
+ const tick=async (op,key='')=>JSON.parse(await sh('node web-sync.mjs '+op+' '+key+(op==='tick'?' wait':'')))
  const {key}=await tick('listen')
  if(!key)return 'busy'
  const until=now()+minutes*60000
@@ -16,11 +17,14 @@ async (tools,{minutes=15,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now
   while(now()<until){
    const state=await tick('tick',key)
    if(state.closed)break
-   if(state.id){
+   if(state.direct){
+    await direct(tools,state.direct,{linger:0})
+    runs++
+   }else if(state.id){
     const result=await worker(tools,state.id)
     if(result!=='ignored')runs++
    }
-   await sleep(3000)
+   await sleep(50)
   }
  }finally{await tick('close',key)}
  return {runs}

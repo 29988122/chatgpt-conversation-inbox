@@ -36,7 +36,7 @@ async ({call,shell,sleep})=>{
    cursor=page.nextCursor
    if(cursor&&(cursors.has(cursor)||!threads.length))throw Error('cursor')
    if(cursor)cursors.add(cursor)
-   await stage('latest-'+index+'.json',{threads,nextCursor:!!cursor})
+   await stage('latest-'+index+'.json',{threads,nextCursor:cursor||null})
    index++
   }while(cursor&&last>end)
   await stage('requested.json',{ids,until:observed})

@@ -1,9 +1,13 @@
+import {directActions,ticket} from './direct-state.mjs'
+import {submitDirect,maintainDirect} from './immediate.mjs'
+import {desktopOpener} from './desktop.mjs'
 import {root} from './candidates.mjs'
 import {requestSync,status,listening} from './web-sync.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 import {randomUUID} from 'node:crypto'
-import {snapshot,act,stateStamp,alternateAnswer} from './store.mjs'
+import {snapshot,act,stateStamp,alternateAnswer,inspectQueue} from './store.mjs'
+const navigate=desktopOpener()
 const port=Number(process.env.PORT||8797),host='127.0.0.1:'+port,token=randomUUID()
 const files={'/':['index.html','text/html'],'/app.js':['app.js','text/javascript'],'/reading.mjs':['reading.mjs','text/javascript'],'/style.css':['style.css','text/css']}
 let state,metadata,stamp,cached,delta
@@ -42,6 +46,7 @@ http.createServer(async(req,res)=>{
   if(req.headers['x-inbox']!==token)return end(403)
   res.setHeader('Content-Type','application/json')
   if(req.method==='GET'&&url.pathname==='/state'){
+   maintainDirect()
    updateState()
    const rev=url.searchParams.get('rev')
    if(rev===state.rev)return end(204)
@@ -57,14 +62,15 @@ http.createServer(async(req,res)=>{
    if(process.env.INBOX_DEMO==='1')return end(200,JSON.stringify({phase:'idle',demo:true}))
    if(fs.statSync(root+'/offline',{throwIfNoEntry:false})?.isFile())return end(403)
    const {id,...result}=req.method==='GET'?status():requestSync()
-   return end(200,JSON.stringify({...result,listening:listening()}))
+   return end(200,JSON.stringify({...result,listening:listening(),direct:!!inspectQueue(ticket)}))
   }
   if(req.method==='POST'&&req.url==='/action'){
    let body='';req.setEncoding('utf8')
    for await(let chunk of req){body+=chunk;if(body.length>200000)return end(413)}
    const input=JSON.parse(body)
-   if(['rename','project','reply','pin','unpin'].includes(input.action)&&(!input.basis||!input.requestId))
-    throw Error('缺少操作識別或對話版本，請重整')
+   if(input.action==='open')return end(200,JSON.stringify(await navigate(input)))
+   if(directActions.includes(input.action)&&process.env.INBOX_DEMO!=='1'&&!fs.existsSync(root+'/offline'))
+    return end(200,JSON.stringify(submitDirect(input)))
    let seq=act(input);return end(200,JSON.stringify({seq}))
   }
   end(404)

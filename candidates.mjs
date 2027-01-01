@@ -14,17 +14,22 @@ export function catalog(){
  const completed=items=>new Set(items.filter(s=>s.sectionId!=='pinned').flatMap(s=>s.itemKeys))
  const done=completed(original.sections),currentDone=completed(sections)
  const pins=new Set(sections.find(s=>s.sectionId==='pinned').itemKeys)
- const seen=new Map()
- let i=0,count=0,complete=false,orderErrors=0,last=Infinity
+ const seen=new Map(),routes=new Map()
+ let cursor,previous,i=0,count=0,complete=false,orderErrors=0,last=Infinity
  while(fs.existsSync(path.join(root,'pages',i+'.json'))){
   const page=read('pages/'+i+'.json'); i++
   for(const t of page.threads){
    count++
    if(t.updatedAt>last)orderErrors++
    last=t.updatedAt
-   if(!seen.has(t.id))seen.set(t.id,t)
+   if(!seen.has(t.id)){
+    seen.set(t.id,t)
+    if(typeof cursor==='string')routes.set(t.id,{cursor,previous,updatedAt:t.updatedAt})
+   }
   }
   if(!page.nextCursor){complete=true;break}
+  previous=typeof cursor==='string'?cursor:undefined
+  cursor=page.nextCursor
  }
  const all=[...seen.values()],period=all.filter(t=>t.updatedAt>=start&&t.kind==='chatgpt')
  const rows=period.filter(t=>!t.projectId&&!done.has(t.id)).map(t=>({...t,pinned:pins.has(t.id)})).sort((a,b)=>b.updatedAt-a.updatedAt)
@@ -34,10 +39,14 @@ export function catalog(){
    if(t.kind!=='chatgpt'||!(t.createdAt>end)||seen.has(t.id)||t.projectId||t.archived||t.isArchived||currentDone.has(t.id))continue
    seen.set(t.id,t);rows.push({...t,pinned:pins.has(t.id),live:true})
   }
+  for(const {cursor,previous,ids} of fresh.routePages||[]){
+   if(typeof cursor!=='string'||!Array.isArray(ids))continue
+   for(const id of ids)if(seen.has(id))routes.set(id,{cursor,previous,updatedAt:seen.get(id).updatedAt})
+  }
  }
  const stats={start,end,pages:i,count,complete,boundary:orderErrors===0&&last<start,unique:all.length,orderErrors,period:period.length,project:period.filter(t=>t.projectId).length,done:period.filter(t=>done.has(t.id)).length,both:period.filter(t=>done.has(t.id)&&t.projectId).length,candidates:rows.filter(t=>!t.live).length,newCount:rows.filter(t=>t.live).length,pins:rows.filter(t=>t.pinned).length}
  if(fresh?.at)stats.refreshAt=fresh.at
- return {rows,stats,projects,sections,currentDone}
+ return {rows,stats,projects,sections,currentDone,routes}
 }
 if(process.argv[1]?.endsWith('/candidates.mjs')){
  if(process.argv[2]==='window'){console.log(JSON.stringify({start,end}));process.exit(0)}

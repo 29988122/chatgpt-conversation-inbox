@@ -1,9 +1,9 @@
 // Desktop-only effects. The caller supplies the native tool boundary; no
 // conversation text, titles or native error payloads go into receipts.
-async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,now=Date.now,control,canCall=()=>true})=>{
+async ({shell,call,sleep,minutes=15,once=false,limit,requestId,direct,linger=0,doneOnly=false,now=Date.now,control,canCall=()=>true})=>{
  if(!Number.isFinite(minutes)||minutes<=0||minutes>60)throw Error('invalid duration')
  const local=control|| (async input=>JSON.parse(await shell("node bridge.mjs writer <<'INBOX_WRITER'\n"+JSON.stringify(input)+'\nINBOX_WRITER')))
- const session=await local({op:'acquire',limit,requestId,doneOnly,interactive:!once&&!doneOnly})
+ const session=await local({op:'acquire',limit,requestId,direct,doneOnly,interactive:!once&&!doneOnly})
  const counts={ok:0,error:0,unknown:0,resolved:0,queued:0,opened:0,local:0,reads:0,pages:0,writes:0}
  if(session.stop)return {...counts,...session}
  const {owner,start}=session
@@ -41,6 +41,15 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
   if(reply?.error||reply?.success===false||reply?.ok===false)interrupt('rejected')
  }
  const read=(id,size=1)=>query('read_thread',{threadId:id,includeOutputs:false,turnLimit:1,maxOutputCharsPerItem:size})
+ // When the service acknowledges a write but serves the exact prior state,
+ // allow one delayed read. Never repeat a mutation or retry an error.
+ async function readBack(fetch,stillPrior){
+  const first=await fetch()
+  if(!direct||!stillPrior(first))return first
+  await sleep(1800)
+  await guard()
+  return fetch()
+ }
  async function sidebar(){
   const {sections}=await query('list_threads',{limit:1})
   if(!Array.isArray(sections)||!sections.length||sections.some(s=>!s.sectionId||!Array.isArray(s.itemKeys))||new Set(sections.map(s=>s.sectionId)).size!==sections.length)interrupt('unavailable')
@@ -54,20 +63,22 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
 
  // A cursor is a routing hint only. Fetch a new page for every decision,
  // including readback. Never reuse another operation's project membership.
- async function find(id,projectId){
+ async function find(id,projectId,route){
   const scope=projectId||''
   if(!hints.has(scope))hints.set(scope,new Map())
   const positions=hints.get(scope)
-  const hint=positions.get(id)
-  const seen=new Set()
+  const hint=positions.has(id)?positions.get(id):!projectId&&route?.cursor
+  const pages=new Map()
+  let budget=direct?4:102
   async function page(cursor){
-   if(seen.has(cursor)||seen.size>=100)interrupt('pagination')
-   if(seen.size)await sleep(1200)
-   seen.add(cursor)
+   if(pages.has(cursor))return pages.get(cursor)
+   if(--budget<0)interrupt('pagination')
+   if(pages.size)await sleep(1200)
    counts.pages++
    const params={source:'chatgpt',mode:'history',archived:false,limit:50,...(projectId?{projectId}:{}),cursor}
    const data=await query('list_threads',params)
    if(!Array.isArray(data.threads)||(!data.threads.length&&data.nextCursor))interrupt('pagination')
+   pages.set(cursor,data)
    for(const row of data.threads)if(row.kind==='chatgpt')positions.set(row.id,cursor)
    return data
   }
@@ -76,13 +87,23 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
    const match=cached.threads.find(t=>t.id===id)
    if(match)return match
    positions.delete(id)
-   // A moving page boundary may invalidate the hint. Start a new,
-   // cycle-checked walk from page one without trusting cached contents.
-   await sleep(1200)
-   seen.clear()
+   // History shifts when newer conversations are inserted. Check the
+   // adjacent page first, then the head for recently changed chats.
+   if(route&&hint===route.cursor){
+    const older=route.updatedAt<=cached.threads.at(-1)?.updatedAt
+    const neighbor=older?cached.nextCursor:route.previous
+    if(neighbor&&!pages.has(neighbor)){
+     const next=await page(neighbor)
+     const row=next.threads.find(t=>t.id===id)
+     if(row)return row
+    }
+   }
   }
+  const seen=new Set()
   let cursor
   for(;;){
+   if(seen.has(cursor))interrupt('pagination')
+   seen.add(cursor)
    const data=await page(cursor)
    const row=data.threads.find(t=>t.id===id)
    if(row)return row
@@ -107,6 +128,7 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
   const {id,action:k,value:v}=j
   if(!/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(id)||!j.known)return invalid('無法辨識 ChatGPT 對話')
   const arg={threadId:id,source:'chatgpt'},b=JSON.parse(j.before)
+  if(direct&&(now()-j.at>=90000||now()<j.at))return invalid('操作已逾時，請重新確認')
   if(k==='open'){
    await effect('navigate_to_codex_page',{threadId:id})
    return confirmed('已向 Codex 提出開啟要求')
@@ -139,7 +161,7 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
    const catalog=await query('list_projects',{})
    if(!catalog.projects?.some(p=>p.projectKind==='chatgpt'&&p.projectId===v))return invalid('目的專案已不存在或無法存取')
   }
-  const row=await find(id,b.project)
+  const row=await find(id,b.project,j.route)
   if(!active(row,id))return invalid('在可用的未封存對話中找不到這一篇')
   if(k==='done'&&row.projectId)return resolved('已在 ChatGPT 專案中，保留原分類，未移動','in_project')
   if(k==='project'&&row.projectId===v)return resolved('已在指定專案中，未重複移動')
@@ -159,7 +181,7 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
   if(['done','pin','unpin'].includes(k)){
    const dest=k==='done'?j.section:k==='pin'?'pinned':null
    await effect('move_thread_to_sidebar_section',{...arg,sectionId:dest})
-   const after=await sidebar()
+   const after=await readBack(sidebar,ss=>ss.some(t=>t.sectionId===(dest||expected))&&section(ss,id)===current)
    if(dest&&!after.some(t=>t.sectionId===dest))return unconfirmed()
    if(!dest&&!after.some(t=>t.sectionId===expected))return unconfirmed()
    return section(after,id)===dest?confirmed('已讀回側欄分區'):unconfirmed()
@@ -167,7 +189,9 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
   if(k==='project'||k==='unproject'){
    const dest=k==='project'?v:null
    await effect('move_thread_to_project',{...arg,projectId:dest})
-   const after=await find(id,dest)
+   const pageStart=counts.pages
+   const after=await readBack(()=>find(id,dest,dest?undefined:j.route),t=>
+    counts.pages-pageStart===1&&active(t,id)&&(t.projectId||null)===(b.project||null))
    if(!active(after,id)||(after.projectId||null)!==dest)return unconfirmed()
    if(!dest&&j.restorePin){
     const actual=section(await sidebar(),id)
@@ -181,14 +205,14 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
   }
   if(k==='rename'){
    await effect('set_thread_title',{...arg,title:v})
-   const after=await read(id)
+   const after=await readBack(()=>read(id),t=>active(t.thread,id)&&t.thread.title===b.title)
    return active(after.thread,id)&&after.thread.title===v?confirmed('已讀回新標題'):unconfirmed()
   }
   if(k==='reply'){
    await effect('send_message_to_thread',{threadId:id,prompt:v})
    await sleep(2000)
-   const detail=await read(id,20000),turn=detail.turns?.[0]
-   const message=turn?.items?.find(i=>i.type==='userMessage')
+   const detail=await readBack(()=>read(id,20000),d=>active(d.thread,id)&&d.turns?.[0]?.id===b.turn)
+   const turn=detail.turns?.[0],message=turn?.items?.find(i=>i.type==='userMessage')
    const text=message?.content?.map(x=>x.text).join('')
    return active(detail.thread,id)&&turn?.id&&turn.id!==b.turn&&!message?.truncated&&text===v?
     confirmed('已讀回新一輪的回覆文字'):unconfirmed()
@@ -199,19 +223,28 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
  function failure(error,k){
   const reason=error.stop||'unavailable'
   const label={cooldown:'服務限流',auth:'登入或權限失效',paused:'已暫停',busy:'其他工作執行中',
-   pagination:'清單分頁無法確認',ambiguous:'對話同時出現在多個分區',expired_reply:'回覆已逾時',
-   unavailable:'Codex 或來源暫時無法使用'}[reason]||'操作中斷'
+   pagination:'清單分頁無法確認',ambiguous:'對話同時出現在多個分區',expired_reply:'回覆已逾時',expired_action:'操作已逾時',
+   changed_draft:'草稿已變更，請重新確認',unavailable:'Codex 或來源暫時無法使用'}[reason]||'操作中斷'
   counts.stop=reason
   if(reason==='cooldown')counts.until=error.until||now()+1800000
   if(attempted)return result('unknown',label+'，已嘗試執行但無法確認，請勿重送')
-  if(['open','reply'].includes(k)||['ambiguous','pagination'].includes(reason))return invalid(label)
+  if(direct||['open','reply'].includes(k)||['ambiguous','pagination'].includes(reason))return invalid(label)
   return result('queued',label+'，尚未送出，留待下次同步')
  }
+ let released=false
  try{
-  let processed=0
+  let processed=0,idleUntil=0
   while(now()<stopAt){
-   const j=await step('claim')
+   const wait=direct?Math.max(0,Math.min(5000,idleUntil-now())):0
+   const j=await step('claim',wait?{wait}:{})
    if(j?.stop){Object.assign(counts,j);break}
+   if(!j&&direct){
+    if(wait&&now()<idleUntil)continue
+    const done=await step('release',{ifEmpty:true})
+    if(done.more)continue
+    released=true
+    break
+   }
    if(!j){if(once||doneOnly)break;await sleep(2500);continue}
    seq=j.seq;attempted=false;guardAt=now()
    let outcome
@@ -223,8 +256,9 @@ async ({shell,call,sleep,minutes=15,once=false,limit,requestId,doneOnly=false,no
    if(outcome.status==='ok'&&['expand','check'].includes(j.action))counts.local++
    processed++
    if(outcome.status==='unknown'||counts.stop||doneOnly&&processed>=4)break
-   await sleep(doneOnly?31000:1200)
+   if(direct)idleUntil=now()+linger
+   if(!direct||outcome.status==='ok')await sleep(doneOnly?31000:1200)
   }
- }finally{await step('release')}
+ }finally{if(!released)await step('release')}
  return counts
 }

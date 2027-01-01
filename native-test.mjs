@@ -17,6 +17,7 @@ function mock(getJob,ack){
    return {}
   }
   if(op!=='release')throw Error(op)
+  return {released:true}
  }
 }
 const id='00000000-0000-0000-0000-000000000000'
@@ -65,3 +66,58 @@ for(const [action,turn,startedAt,expected] of [['rename','different',100,'error'
  assert.equal(reads,1)
 }
 console.log('PASS no mutation after export identity or time mismatch, new response can be checked')
+
+// The saved cursor selects a page, never the actual target. A fresh native row
+// is mandatory, and each find uses a private four-page budget.
+for(const [at,expected] of [
+ ['p25',['p25']],['p26',['p25','p26']],['p24',['p25','p24']],
+ ['head',['p25','p26','head']],['missing',['p25','p26','head','p2']]
+]){
+ let claimed=false,receipt
+ const pages=[]
+ const control=mock(()=>{
+  if(claimed)return
+  claimed=true
+  return {known:true,present:true,seq:1,id,action:'rename',value:'same',at:Date.now(),
+   route:{cursor:'p25',previous:'p24',updatedAt:100},before:JSON.stringify({state:'inbox',title:'same',turn:'original'})}
+ },status=>receipt=status)
+ const call=async(k,p)=>{
+  assert.equal(k,'list_threads')
+  if(!p.mode)return {sections:[{sectionId:'pinned',itemKeys:[]}]}
+  const name=p.cursor||'head'
+  pages.push(name)
+  return {threads:[{id:name===at?id:'other',title:'same',kind:'chatgpt',updatedAt:at==='p24'?90:120}],
+   nextCursor:({p25:'p26',head:'p2',p2:'p3'})[name]}
+ }
+ const result=await sync({control,call,direct:'sample',sleep:async()=>{},once:true})
+ assert.deepEqual(pages,expected)
+ assert.equal(result.writes,0)
+ assert.equal(receipt,at==='missing'?'error':'resolved')
+ if(at==='missing')assert.equal(result.stop,'pagination')
+}
+console.log('PASS page 25 in one lookup, both drift directions, return to head and four-page ceiling')
+
+for(const mode of ['lag','conflict','throttle','unchanged']){
+ let claimed=false,writes=0,reads=0,receipt
+ const control=mock(()=>{
+  if(claimed)return
+  claimed=true
+  return {known:true,present:true,seq:1,id,action:'rename',value:'new',at:Date.now(),
+   before:JSON.stringify({state:'inbox',title:'previous',turn:'original'})}
+ },status=>receipt=status)
+ const call=async k=>{
+  if(k==='list_threads')return {sections:[{sectionId:'pinned',itemKeys:[]}],threads:[{id,title:'previous',kind:'chatgpt'}]}
+  if(k==='set_thread_title'){writes++;return {ok:true}}
+  assert.equal(k,'read_thread')
+  if(writes)reads++
+  if(reads&&mode==='throttle')throw Object.assign(Error('429'),{stop:'cooldown'})
+  const title=reads&&mode==='conflict'?'other':reads===2&&mode==='lag'?'new':'previous'
+  return {thread:{id,title,kind:'chatgpt'},turns:[{id:'original',status:'completed'}]}
+ }
+ const result=await sync({control,call,direct:'sample',sleep:async()=>{},once:true})
+ assert.equal(writes,1)
+ assert.equal(reads,['lag','unchanged'].includes(mode)?2:1)
+ assert.equal(receipt,mode==='lag'?'ok':'unknown')
+ if(mode==='throttle')assert.equal(result.stop,'cooldown')
+}
+console.log('PASS one delayed read only for exact prior state, no retry on conflict or throttle, never two writes')

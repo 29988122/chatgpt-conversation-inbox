@@ -10,7 +10,7 @@ export function readerFixture(){
  write('source.json',{sections:[{sectionId:'pinned',itemKeys:[]},{sectionId:'a',name:'已看完',itemKeys:[]},{sectionId:'b',name:'已看完2',itemKeys:[]}],projects:[{projectId:'abc',label:'測試專案'}]})
  const variant={version:1,verified:1200,answers:{}}
  const threads=Array.from({length:1202},(_,i)=>{
-  const id='sample-'+String(i+1).padStart(4,'0')
+  const id=i===0?'00000000-0000-0000-0000-000000000001':'sample-'+String(i+1).padStart(4,'0')
   const updatedAt=end-60-i*21000
   const time=i<1200?updatedAt:start-86400
   const t={id,kind:'chatgpt',isWork:i%17===0,updatedAt,projectId:null,

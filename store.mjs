@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto'
 import {DatabaseSync} from 'node:sqlite'
 import {root,catalog,read,start,end} from './candidates.mjs'
+import {pendingTicket} from './direct-state.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 process.umask(0o077)
@@ -72,6 +73,8 @@ export function snapshot(){
  const {stats,projects,rows,currentDone}=sync(),ids=new Set(rows.map(t=>t.id))
  const jobs=all('SELECT * FROM jobs ORDER BY seq DESC')
  const pending=new Map(jobs.filter(j=>['queued','running','unknown','error'].includes(j.status)).map(j=>[j.id,j]))
+ const requests=new Map()
+ for(const j of jobs)if(j.status==='ok'&&['reply','check'].includes(j.action)&&!requests.has(j.id))requests.set(j.id,j)
  const newerActions=new Set(jobs.filter(j=>j.status==='ok'&&j.at>=(stats.refreshAt||0)).map(j=>j.id))
  const cards=[]
  let excluded=0,outside=0
@@ -88,9 +91,11 @@ export function snapshot(){
   let job=pending.get(t.id)
   if(job&&!ids.has(c.id))note='這篇已不在最新待整理清單。保留原操作紀錄，未自動重送。'
   if(currentDone.has(t.id)&&!newerActions.has(t.id)&&!job&&!['project','done'].includes(state)){excluded++;continue}
-  cards.push({id:t.id,basis:basisFor(c,t,d),title:c.title??t.title,work:t.isWork,time,state,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
+  const last=requests.get(c.id)
+  const waiting=state==='waiting'||state==='later'&&last?.action==='reply'&&JSON.parse(last.before).turn===d?.turn
+  cards.push({id:t.id,basis:basisFor(c,t,d),title:c.title??t.title,work:t.isWork,time,state,waiting,note,loaded:!!d,q:d?.q||'',a:d?.a||'',
    attachments:d?.attachments,attachmentOnly:d?.attachmentOnly,alternate:!!variantFor(t.id,d),
-   source:d?.source||'native',cut:d?.truncated,job:job&&{seq:job.seq,action:job.action,status:job.status,note:job.note},draft:c.draft})
+   source:d?.source||'native',cut:d?.truncated,job:job&&{seq:job.seq,action:job.action,status:job.status,note:job.note,direct:!!JSON.parse(job.before).direct},draft:c.draft})
  }
  cards.sort((a,b)=>b.time-a.time||a.id.localeCompare(b.id))
  let online=false
@@ -101,9 +106,18 @@ export function snapshot(){
  const syncRetryAt=until>Date.now()?until:0
  const retryAt=pendingCount?syncRetryAt:0
  const intake=!pendingCount?'內容已取得':fs.existsSync(path.join(root,'pause'))?'已暫停':retryAt?'限流等待中':Date.now()-latest<45000?'取得中':'等候續抓'
- return {demo:process.env.INBOX_DEMO==='1',local:!!readMode,stats:{...stats,intake,retryAt,syncRetryAt,variantError,excluded,outside},projects,cards,online,paused:fs.existsSync(path.join(root,'pause')),prefs:Object.fromEntries(all('SELECT * FROM prefs').map(p=>[p.k,JSON.parse(p.v)])),history:jobs.slice(0,50).map(({seq,id,action,status,at,note,undo})=>({seq,id,action,status,at,note,undo}))}
+ const history=jobs.slice(0,50).map(({seq,id,action,status,at,note,undo,before})=>
+  ({seq,id,action,status,at,note,undo,direct:!!JSON.parse(before||'{}').direct}))
+ return {demo:process.env.INBOX_DEMO==='1',local:!!readMode,stats:{...stats,intake,retryAt,syncRetryAt,variantError,excluded,outside},projects,cards,online,paused:fs.existsSync(path.join(root,'pause')),prefs:Object.fromEntries(all("SELECT * FROM prefs WHERE k='view'").map(p=>[p.k,JSON.parse(p.v)])),history}
 }
-export function act({id,action,value='',undo=null,requestId,basis}){
+export function knownConversation(id){
+ if(readMode)return false
+ const card=get('SELECT meta FROM cards WHERE id=?',id)
+ if(!card)return false
+ const t=JSON.parse(card.meta)
+ return t.id===id&&t.kind==='chatgpt'&&!t.archived&&!t.isArchived
+}
+export function act({id,action,value='',undo=null,requestId,basis,expectedDraft},admit){
  const data=sync()
  if(action==='prefs'){run('INSERT OR REPLACE INTO prefs VALUES(?,?)','view',JSON.stringify(value));return}
  if(action==='pause'){let f=path.join(root,'pause');if(value)fs.writeFileSync(f,'');else fs.rmSync(f,{force:true});return}
@@ -114,6 +128,7 @@ export function act({id,action,value='',undo=null,requestId,basis}){
   if(action==='cancel'&&!readMode){
    const changed=run("UPDATE jobs SET status='cancelled' WHERE id=? AND seq=? AND status IN ('queued','error')",id,Number(value))
    if(!changed.changes)throw Error('操作已開始或已結束，無法撤回')
+   pendingTicket({get,run})
    return
   }
   if((action==='undo'&&(!Number.isSafeInteger(undo)||undo<1))||(action!=='undo'&&undo!==null))throw Error('無效的復原序號')
@@ -140,7 +155,11 @@ export function act({id,action,value='',undo=null,requestId,basis}){
    run("UPDATE cards SET state='done' WHERE id=?",id)
    return run("INSERT INTO jobs(id,action,before,status,at,note) VALUES(?,?,?,'ok',?,?)",id,'done',JSON.stringify({state:c.state,requestId}),Date.now(),'僅本機').lastInsertRowid
   }
-  if(action==='draft'){run('UPDATE cards SET draft=? WHERE id=?',value,id);return}
+  if(action==='draft'){
+   if(expectedDraft!==undefined&&c.draft!==expectedDraft&&c.draft!==value)
+    throw Error('另一個分頁已變更草稿，未覆蓋。請先保留目前文字，再重新開啟對話。')
+   run('UPDATE cards SET draft=? WHERE id=?',value,id);return
+  }
   const job=get("SELECT * FROM jobs WHERE id=? AND status IN ('queued','running','error','unknown')",id)
   if(job)throw Error('已有操作尚未確認')
   if(action==='keep'||action==='unkeep'){
@@ -163,13 +182,21 @@ export function act({id,action,value='',undo=null,requestId,basis}){
   if(action==='reply'){
    let ready=false
    try{ready=Date.now()-fileStamp('bridge')<45000&&read('bridge').interactive===true}catch{}
-   if(!value.trim()||value.length>20000||!ready)throw Error('即時回覆未連線，請保留草稿')
+   if(!value.trim()||value.length>20000)throw Error('請輸入 1 到 20,000 字的回覆')
+   if(admit&&c.draft!==value)throw Error('草稿已變更，未送出')
+   if(!admit&&!ready)throw Error('即時回覆未連線，請保留草稿')
   }
-  if(action==='check'&&c.state!=='waiting')throw Error('目前沒有等候中的回答')
+  if(action==='check'&&c.state!=='waiting'){
+   const last=get("SELECT action,before FROM jobs WHERE id=? AND status='ok' AND action IN ('reply','check') ORDER BY seq DESC LIMIT 1",id)
+   if(c.state!=='later'||last?.action!=='reply'||JSON.parse(last.before).turn!==JSON.parse(c.detail)?.turn)
+    throw Error('目前沒有等候中的回答')
+  }
   if(!undo&&['done','project'].includes(c.state)&&!['open','expand'].includes(action))throw Error('這篇已整理')
   const detail=JSON.parse(c.detail)
-  const before=JSON.stringify({requestId,state:c.state,turn:detail?.turn,live:detail?.live,exportTime:detail?.source==='export'?detail.time:null,project:c.state==='project'?get("SELECT value FROM jobs WHERE id=? AND action='project' AND status='ok' ORDER BY seq DESC LIMIT 1",id)?.value:null,title:c.title??JSON.parse(c.meta).title})
-  return run("INSERT INTO jobs(id,action,value,before,status,at,undo) VALUES(?,?,?,?,'queued',?,?)",id,action,value,before,Date.now(),undo).lastInsertRowid
+  const direct=admit?.({get,run})
+  const before=JSON.stringify({requestId,direct,state:c.state,turn:detail?.turn,live:detail?.live,exportTime:detail?.source==='export'?detail.time:null,project:c.state==='project'?get("SELECT value FROM jobs WHERE id=? AND action='project' AND status='ok' ORDER BY seq DESC LIMIT 1",id)?.value:null,title:c.title??JSON.parse(c.meta).title})
+  return run("INSERT INTO jobs(id,action,value,before,status,at,undo,note) VALUES(?,?,?,?,'queued',?,?,?)",
+   id,action,value,before,Date.now(),undo,direct?'已要求桌面立即處理，尚未送出':null).lastInsertRowid
  })
 }
 export function queueInfo(limit=Number.MAX_SAFE_INTEGER){
@@ -179,6 +206,7 @@ export function queueInfo(limit=Number.MAX_SAFE_INTEGER){
 
 // Both the desktop CLI and the loopback server use the same SQLite writer
 // lock. A callback must never wait for network I/O while holding this lock.
+export const inspectQueue=fn=>fn({get})
 export const withQueue=fn=>transaction(()=>fn({get,run}))
 
 // A positive native project match supersedes a failed "done" intent. Absence

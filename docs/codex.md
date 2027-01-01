@@ -36,7 +36,7 @@ text(await run(tools, "sync", {minutes:15}))
 
 ## 本機服務與更新
 
-啟動器將九個執行檔複製到私人資料目錄下的 runtime，並使用目前登入階段的 launchctl 工作 local.chat-inbox.reader 啟動。沒有設置開機自動執行。要停止請執行 `launchctl remove local.chat-inbox.reader`。更新程式後先停止再雙擊啟動器，避免舊程序繼續提供舊版網頁。限流與跨截止日擷取測試可用 `node intake-test.mjs`。以 `node reader-test.mjs` 在獨立暫存目錄測試大量擷取後的排序、分頁與增量更新，無須登入或連線雲端。
+啟動器將十二個執行檔複製到私人資料目錄下的 runtime，並使用目前登入階段的 launchctl 工作 local.chat-inbox.reader 啟動。沒有設置開機自動執行。要停止請執行 `launchctl remove local.chat-inbox.reader`。更新程式後先停止再雙擊啟動器，並重整網頁。限流與跨截止日擷取測試可用 `node intake-test.mjs`。以 `node reader-test.mjs` 在獨立暫存目錄測試大量擷取後的排序、分頁與增量更新，無須登入或連線雲端。
 
 ## 官方匯出與背景補缺
 
@@ -97,6 +97,29 @@ text(await eval(source.output)(tools,'refresh',{max:10,interval:60000}))
 
 已收錄的截止後對話若更新時間改變，會重新核對最後一輪。原始資料先保留在私人資料夾的 prior-live。含草稿、有未確認操作或已分類的對話會保留既有內容，計入 protectedCount。原始截止日之前的固定清單仍以當時的匯出核對結果為準。可用 `node latest-test.mjs` 及 `node pickup-test.mjs` 測試新舊資料並存、專案與分區排除、斷點續抓、單次補取與寫入保護。
 
+### 即時操作
+
+收到「拾頁即時操作」時，請在原本設定的本專案 Codex 桌面對話裡使用 functions.exec。先核對本機程式來源。請求只有一個一次性 UUID，不能從對話內容猜測或另找舊請求。使用下列呼叫等候完成，只需回報筆數和結果。已處理、過期或沒有對應操作時結束。
+
+```js
+const src=await tools.exec_command({cmd:'cat instant-worker.js'})
+if(src.exit_code!==0)throw Error('missing worker')
+const id='在這裡代入本次請求 ID'
+text(await eval(src.output)(tools,id))
+```
+
+這個入口不啟動一般同步，不讀取新對話。它會檢查本人的按鍵紀錄、對話來源、分區、專案、標題及最後一輪。回覆須有明確送出紀錄和相同草稿。標題、草稿、對話 ID 與目的專案只在本機與原生操作之間傳遞，不放進喚醒訊息。雲端寫入需讀回確認。只有服務仍傳回原值時才會延遲多讀一次，不會因此再寫一次。
+
+桌面須在 60 秒內接手，每筆超過 90 秒就不再開始寫入。相近的點選共用同一個接收工作，最後一筆後最多再等 15 秒，期間只查看本機有無新按鍵。即時操作與一般同步互斥。桌面沒有接手時請確認已登入、設定的專案對話可用，並檢查「盤點」。未送出的舊請求不會在下次同步時補送。
+
+清單分頁位置只用來加速查找。拾頁每次仍要向原生工具讀取目前的目標資料。一個即時查找最多讀四頁。若位置漂移太遠，請用「Codex 開啟」確認原對話。檢查位置、過期、限流、失聯與重複點擊可執行 `node native-test.mjs` 和 `node immediate-test.mjs`。測試使用隔離資料，不會對帳號送出訊息。
+
+#### 介面與版本限制
+
+- [OpenAI Conversations API](https://developers.openai.com/api/docs/guides/conversation-state) 用於 Responses API 的對話狀態。[ChatGPT 專案](https://help.openai.com/en/articles/10169521-projects-in-chatgpt) 中的個人既有對話由桌面原生工具處理。使用 [App Server](https://learn.chatgpt.com/docs/app-server) 呼叫工具需要該工作階段已連接相應的 MCP 伺服器。單獨啟動 CLI 不保證有桌面帳號的原生工具。
+- [官方深層連結](https://learn.chatgpt.com/docs/reference/commands#deep-links) 中的 `codex://threads/<thread-id>` 用於本機對話。拾頁把 `https://chatgpt.com/c/<id>` 交給 macOS 已安裝的 ChatGPT 桌面版開啟。系統接受連結僅代表成功交付，桌面版本、登入狀態和對話存取權仍會影響畫面。
+- 有已啟動的按鍵接收工作時優先交給它。否則使用已設定的 CLI `queue` 和背景喚醒連結 `codex://threads/wake/<id>`，僅指定本機拾頁專案對話。此連結有[社群使用案例](https://reaktor.build/docs/agent-plane-running)，未列在上述官方公開連結表內。版本改變可能使喚醒失效。CLI 排入成功不算桌面已接手，需以本機操作回執為準。這個做法仍受服務限流及 Codex 額度限制，無須瀏覽器擴充功能、網站 Cookie 或私有網路端點。
+
 ### 網頁同步
 
 右上角「同步」會先找已連線的桌面接收工作，沒有才透過 Codex CLI 的 queue 指令嘗試喚起本機拾頁桌面對話。只傳送固定指令及一次性請求 ID，原生工具負責執行。請保持桌面版開啟。等待超過三分鐘的請求失效。連按不會重複送出。同步只處理按下時已提交的操作，接著查詢新對話及更新。草稿不送出，失敗或結果不明的操作不重試。同步會使用目前帳號的 Codex 額度。
@@ -111,7 +134,7 @@ text(await eval(source.output)(tools,'refresh',{max:10,interval:60000}))
 | 已確認 | 寫入後已讀回目標狀態。開啟操作只記錄桌面接收要求，無法保證視窗已切換。 |
 | 不需重複操作 | 原生狀態已符合要求，或已確認你把對話分到專案。沒有再次移動，也不提供反向操作。 |
 
-同一次網頁操作使用同一識別碼。只有本機回執遺失時會重查一次，原生操作不因回執遺失重送。改名、回覆、釘選與移至專案會核對瀏覽時的對話版本。「看完」適用於整篇，不會因後續回答而失效。回覆限已連線的互動工作，超過 90 秒就保留草稿，需重新確認。
+同一次網頁操作使用同一識別碼。只有本機回執遺失時會重查一次，原生操作不因回執遺失重送。改名、回覆、釘選與移至專案會核對瀏覽時的對話版本。「看完」適用於整篇，不會因後續回答而失效。網頁送出回覆走即時操作流程，草稿不隨一般同步送出。
 
 網頁、互動與批次共用一個寫入權。寫入工作逾 5 分鐘沒有回報，下次提交會收回舊工作權限，分開記錄尚未送出與結果未確認。讀取與寫入共用冷卻時間。收到 429 立即停止，至少等 30 分鐘，若服務指定更久則依其指示。冷卻結束不會自行啟動新同步。
 

@@ -16,6 +16,14 @@ function glyph(name){
 const labels={inbox:'待整理',queue:'待同步',done:'已處理'}
 const verbs={chrome:'Chrome 開啟',done:'看完',pin:'釘選',unpin:'取消釘選',project:'移至專案',unproject:'移出專案',reply:'回覆',rename:'重新命名',open:'Codex 開啟',expand:'補取長文',check:'檢查回答'}
 const statusText={queued:'排隊中',running:'執行中',unknown:'結果未確認',error:'未送出',resolved:'不需重複操作',ok:'已確認',cancelled:'已撤回',local:'本機'}
+const inFlight=j=>j?.direct&&['queued','running'].includes(j.status)
+const liveAction=()=>data?.cards.some(c=>inFlight(c.job))
+function receipt(j){
+ const verb=verbs[j.action]||'操作'
+ if(inFlight(j))return verb+(j.status==='queued'?' · 等待 Codex 接手':' · 正在處理')
+ if(j.status==='error'||j.status==='unknown')return verb+' · '+(j.note||statusText[j.status])
+ return verb+' · '+(j.status==='ok'?'已確認':j.note||statusText[j.status])
+}
 const fields=['order','search','size']
 let data,tab='inbox',slots=[],offset=0,focus=0,list=[],limit=9,selection=null,rev='',busy=false,timer,saveTimer
 const date=t=>new Date((t+28800)*1000).toISOString().slice(0,16).replace('T',' ')
@@ -32,8 +40,9 @@ async function request(url,payload){
 }
 // A lost HTTP acknowledgement must not create a second native effect.
 const submitting=new Map()
-async function post(action,id,value,undo,basis){
+async function post(action,id,value,undo,basis,confirmReply){
  const input={action,id,value,undo,basis}
+ if(action==='reply'&&confirmReply===true)input.confirmReply=true
  if(data?.local||['prefs','pause','draft','cancel'].includes(action))return request('/action',input)
  if(submitting.has(id))throw Error('這篇正在提交，請稍候')
  const requestId=crypto.randomUUID()
@@ -67,13 +76,19 @@ async function refresh(force=false){
   // Saving the current view must not replace controls or text the user is selecting.
   const redraw=force||!data||update.changes?.length!==0||update.base!==rev||
    data.online!==res.online||JSON.stringify(data.stats)!==JSON.stringify(res.stats)
+  const finished=data&&res.history.filter(j=>j.direct&&!inFlight(j)&&j.status!=='cancelled'&&
+   data.history.some(old=>old.seq===j.seq&&inFlight(old)))
   data=res;rev=res.rev
   if(data.local){$('#sync').hidden=true;$('#syncNote').hidden=true}
   if(redraw)render()
+  if(finished?.length){
+   const attention=finished.find(j=>j.status==='error'||j.status==='unknown')
+   toast(receipt(attention||finished[0])+(finished.length>1?' · 本次 '+finished.length+' 筆詳見盤點':''))
+  }
  }catch(e){toast(e.message)}finally{busy=false}
 }
 function group(c){
- if(c.job)return 'queue'
+ if(c.job&&!inFlight(c.job))return 'queue'
  return ['done','project','kept'].includes(c.state)?'done':'inbox'
 }
 function matches(c){
@@ -89,7 +104,6 @@ function render(){
   let b=button(label,()=>{tab=key;reset()},tab===key?'active':'')
   b.append(node('b',counts[key]||0));return b
  }))
- $('#sync').title='先寫回待同步操作，再取得新對話。草稿與上次失敗的操作不會送出。'
  const progress=data.stats.intake+' · '+(data.cards.length-pending)+' / '+data.cards.length
  $('#report').textContent='盤點 ↗'
  $('#report').title=progress
@@ -239,11 +253,11 @@ function conversationLink(c){
 function actionRow(c,container){
  let actions
  if(data.local)actions=tab==='inbox'?['done']:[]
- else if(c.job)actions=['chrome']
+ else if(c.job)actions=['chrome','open']
  else if(!c.loaded&&tab==='inbox')actions=['done','chrome','open']
  else if(tab==='done')actions=['chrome','open']
  else actions=['done','chrome',c.state==='later'?'unpin':'pin','project','rename','reply','open']
- if(!c.job&&c.state==='waiting')actions.push('check')
+ if(!c.job&&c.waiting)actions.push('check')
  if(!data.local&&!c.job&&c.cut&&tab==='inbox')actions.push('expand')
  for(const key of actions){
   if(key==='chrome'){
@@ -257,6 +271,7 @@ function actionRow(c,container){
    link.prepend(glyph('out'));container.append(link);continue
   }
   const b=button(verbs[key],()=>operate(c,key),key==='done'?'primary':'')
+  if(key==='open')b.title='直接在桌面開啟原對話，不變更已讀狀態'
   if(key==='done')b.prepend(glyph('check'))
   container.append(b)
  }
@@ -265,7 +280,7 @@ function card(c,i){
  const el=node('article',null,focus===i?'focus':'');el.dataset.id=c.id
  const meta=node('div',null,'meta'),title=node('h2',c.title||'無標題'),copy=node('div',null,'copy read'),tools=node('div',null,'tools actions')
  if(selection){
-  let box=node('input');box.type='checkbox';box.checked=selection.has(c.id)
+  let box=node('input');box.type='checkbox';box.checked=selection.has(c.id);box.disabled=!!c.job
   box.onchange=()=>{if(box.checked)selection.add(c.id);else selection.delete(c.id);render()};meta.append(box)
  }
  const stamp=node('time',date(c.time).slice(5));stamp.title=date(c.time)
@@ -279,24 +294,29 @@ function card(c,i){
  el.onpointerdown=()=>select(i)
  copy.onclick=()=>{if(!window.getSelection().toString())detail(c)}
  if(c.job?.note)copy.append(node('div','第 '+c.job.seq+' 筆 · '+c.job.note,'job-note'))
+ if(c.waiting)copy.append(node('div','回覆已送出。下方仍顯示前一輪，可在 Codex 查看新回答。','job-note'))
  if(c.note)copy.append(node('div',c.loaded?c.note:'尚未下載內文，可直接開啟原對話。','warn'))
  if(c.question){const q=node('div',null,'question');q.append(node('b','我'),node('span',c.question));copy.append(q)}
  if(c.a)copy.append(rich(c.a))
  if(c.job){
-  tools.append(node('span',verbs[c.job.action]+' · '+statusText[c.job.status]))
-  if(['queued','error'].includes(c.job.status))tools.append(button('撤回',()=>submit(c,'cancel',String(c.job.seq))))
+  tools.append(node('span',inFlight(c.job)?receipt(c.job):verbs[c.job.action]+' · '+statusText[c.job.status]))
+  if(['queued','error'].includes(c.job.status))tools.append(button(c.job.status==='error'?'移回待整理':'撤回',()=>submit(c,'cancel',String(c.job.seq))))
  }
  actionRow(c,tools)
  const head=node('div',null,'card-head cap');head.append(title,meta);if(meta.children.length>3)head.classList.add('extra')
  el.append(head,copy,tools);return el
 }
-async function submit(c,action,value='',undo){
+async function submit(c,action,value='',undo,confirmReply){
  try{
-  await post(action,c.id,value,undo,c.basis);dlg.close();selection=null
+  const result=await post(action,c.id,value,undo,c.basis,confirmReply);dlg.close();selection=null
   if(action==='cancel'||action==='undo'){
    tab='inbox';slots=[];offset=0
   }
   await refresh(true);remember()
+  if(result.direct){
+   const j=data.history.find(j=>j.seq===result.seq)||{action,...result}
+   toast(receipt(j));syncStatus();return
+  }
   toast(data.local?(action==='done'?'已在本機標為看完':'已復原'):action==='done'?'已標為看完，等待同步至「已看完2」':action==='cancel'?'已撤回':data.online?'已排入同步':'已存到本機待同步，尚未寫回 Codex')
  }catch(e){toast(e.message)}
 }
@@ -330,6 +350,11 @@ function detail(c){
  info.append(compare)
 }
 function operate(c,k){
+ if(k==='open'){
+  if(data.demo)return toast('範例模式不會開啟桌面對話')
+  toast('正在開啟 Codex…')
+  return post('open',c.id).then(()=>toast('已交給 Codex 開啟'))
+ }
  if(k==='project')return projects([c])
  if(k!=='reply'&&k!=='rename')return submit(c,k)
  modal(verbs[k]+' · '+c.title)
@@ -338,37 +363,54 @@ function operate(c,k){
   if(c.question)body.append(node('div',c.question,'q'))
   if(c.a)body.append(rich(c.a))
   input.maxLength=20000;input.value=c.draft;input.placeholder='回覆原對話，草稿只存在本機'
-  let saving=Promise.resolve()
-  input.oninput=()=>{const value=input.value;c.draft=value;saving=saving.then(()=>post('draft',c.id,value)).catch(e=>toast(e.message))}
-  input.flush=()=>saving
+  let saving=Promise.resolve(),saved=c.draft,conflict
+  input.oninput=()=>{
+   const value=input.value
+   saving=saving.then(async()=>{
+    if(conflict)return
+    await request('/action',{action:'draft',id:c.id,value,expectedDraft:saved})
+    saved=c.draft=value
+   }).catch(e=>{conflict=e;toast('草稿未存入。'+e.message)})
+  }
+  input.flush=async()=>{await saving;if(conflict)throw conflict}
  }else input.value=c.title
  let send=button(reply?'送出至原對話':'儲存名稱',async()=>{
   const value=input.value
   if(!value.trim()||send.disabled)return
   send.disabled=true;input.disabled=true
   try{
-   if(reply){await input.flush();await post('draft',c.id,value)}
-   await submit(c,k,value)
+   if(reply)await input.flush()
+   await submit(c,k,value,undefined,reply)
   }finally{input.disabled=false;send.disabled=false}
  },'primary')
  body.append(input,send)
- if(reply&&!data.online){send.disabled=true;body.append(node('p','原生同步未連線，目前只儲存草稿。','warn'))}
+ if(reply&&data.demo){send.disabled=true;body.append(node('p','範例模式只儲存草稿。','warn'))}
+ else if(!data.demo)body.append(node('p',reply?'按下送出就會回覆原對話，不需再按同步。未送出時會保留草稿。':'儲存後立即請 Codex 改名，不需再按同步。','origin'))
  input.focus();input.scrollIntoView({block:'center'})
 }
 function projects(cards){
  modal('移至雲端專案 · '+cards.length+' 篇')
- for(const p of data.projects)body.append(button(p.label,()=>batch(cards,'project',p.projectId)))
+ if(!data.projects.length)body.append(node('p','清單裡沒有可用的雲端專案。'))
+ else if(!data.demo)body.append(node('p','選擇專案後就會立即移動，不需再按同步。','origin'))
+ for(const p of data.projects)body.append(button(p.label,()=>cards.length===1?submit(cards[0],'project',p.projectId):batch(cards,'project',p.projectId)))
 }
+let batching=false
 async function batch(cards,action,value=''){
+ if(batching)return
+ batching=true
  let n=0
- try{for(const c of cards){await post(action,c.id,value,undefined,c.basis);n++}}
- finally{selection=null;dlg.close();await refresh(true);remember();toast(data.local?'已在本機標為看完 '+n+' 篇':'已排入 '+n+' 篇，請查看待同步')}
+ try{
+  for(const b of body.querySelectorAll('button'))b.disabled=true
+  for(const c of cards){await post(action,c.id,value,undefined,c.basis);n++}
+  toast(data.local?'已在本機標為看完 '+n+' 篇':action==='project'&&!data.demo?'已請 Codex 處理 '+n+' 篇，確認結果請見盤點':'已排入 '+n+' 篇，請查看待同步')
+ }catch(e){toast('已提交 '+n+' / '+cards.length+' 篇，已停止。'+e.message)}
+ finally{batching=false;selection=null;dlg.close();document.body.append($('#toast'));await refresh(true);remember();syncStatus()}
 }
 $('#batch').onclick=()=>{
  if(!selection){selection=new Set();render();return}
  const cards=list.filter(c=>selection.has(c.id)&&!c.job)
  modal('已選 '+cards.length+' 篇')
- body.append(button('選取本頁',()=>{slots.forEach(c=>selection.add(c.id));dlg.close();render()}),button('結束選取',()=>{selection=null;dlg.close();render()}))
+ body.append(button('選取本頁',()=>{slots.filter(c=>!c.job).forEach(c=>selection.add(c.id));dlg.close();render()}),button('結束選取',()=>{selection=null;dlg.close();render()}))
  if(cards.length&&tab==='inbox'){
   body.append(button('全部標為看完',()=>batch(cards,'done')))
   if(!data.local&&cards.every(c=>c.loaded))body.append(button('全部移至專案',()=>projects(cards)))
@@ -401,7 +443,7 @@ function report(){
   'Chat 和 Work 皆為 ChatGPT 雲端對話，依原生清單的 isWork 欄位區分。這裡不含本機 Codex 專案。',
   '沒有文字回答 '+number('unanswered')+'，僅附件提問 '+number('files')+'，仍有截斷 '+number('cut')+'。僅保留最後一輪，缺答時不挪用上一輪的回答。',
   s.variantError?'本機對照檔無法讀取。已保留目前版本，請重新核對匯出檔。':'有 '+number('compare')+' 筆同一輪的兩個版本可比對。展開後可切換原生與官方匯出版，文字差異可能來自引文、格式或內文。',
-  data.online?'已連接 Codex 原生操作。':'按右上角「同步」即可寫回操作並取得新對話。等待時請保持 Codex 桌面版開啟。若未接手，請在拾頁專案對話輸入「執行拾頁網頁同步」。'
+  '改名、回覆、移至專案和釘選會立即請 Codex 處理，可能使用 Codex 額度。「同步」用於看完、其他待同步操作與新對話。未送出或結果未確認的操作不會自動重送。'
  ])body.append(node('p',t))
  if($('#syncNote').textContent)body.append(node('p',$('#syncNote').title))
  if(syncPhase==='waiting'||syncPhase==='expired'||syncPhase==='failed'){
@@ -419,7 +461,7 @@ $('#report').onclick=report
 $('#help').onclick=()=>{
  modal('拾頁 · 快捷操作')
  if(data.local){body.append(node('p','方向鍵切換，空白鍵專讀，Esc 返回。D 看完，⌘Z 復原。這份清單只存在本機。'));return}
- for(let t of ['方向鍵選取，空白鍵展開，Esc 返回。','D 看完　P 釘選或取消　M 移至專案　R 回覆　⌘Z 復原','請在 Chrome 的拾頁分頁上按住 ⌘ 點「在 Chrome 開啟」，或用滑鼠中鍵。開啟時會一併標為看完。一般單擊只提示操作方式，不會標記。','只閱讀會留在待整理。看完移入「已看完2」，不會封存。','原生操作離線時可以分類、改名、存草稿。排隊不代表已完成，請查看待同步。','內容採最後一輪原文，長文可捲動。點選標題或內文展開。'])body.append(node('p',t))
+ for(let t of ['方向鍵選取，空白鍵展開，Esc 返回。','D 看完　P 釘選或取消　M 移至專案　R 回覆　⌘Z 復原','請在 Chrome 的拾頁分頁上按住 ⌘ 點「在 Chrome 開啟」，或用滑鼠中鍵。開啟時會一併標為看完。一般單擊只提示操作方式，不會標記。','「Codex 開啟」直接跳到桌面原對話，不改拾頁分類。看完會在同步時移入「已看完2」，不會封存。','改名、釘選、移至專案和送出回覆會直接交給桌面處理，可能使用 Codex 額度。請保持 Codex 開啟並登入。草稿只存在本機，未確認時請先查看原對話。','內容採最後一輪原文，長文可捲動。點選標題或內文展開。'])body.append(node('p',t))
 }
 document.onkeydown=e=>{
  if(dlg.open||e.isComposing||/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||!data)return
@@ -443,7 +485,14 @@ document.onkeydown=e=>{
  if(action&&(!data.local||k==='d')&&!c.job&&tab==='inbox'&&(c.loaded||k==='d')){e.preventDefault();operate(c,action)}
 }
 await refresh()
-setInterval(()=>{if(!document.hidden&&!dlg.open)refresh()},5000)
+// Poll only the local revision. No cloud reads or writes on a timer.
+let lastRead=Date.now()
+function checkReceipts(){
+ if(document.hidden||dlg.open||busy)return
+ if(liveAction()||Date.now()-lastRead>=5000){lastRead=Date.now();refresh()}
+}
+setInterval(checkReceipts,750)
+document.addEventListener('visibilitychange',checkReceipts)
 
 const syncButton=$('#sync'),syncNote=$('#syncNote')
 let syncPhase='',checking=false
@@ -458,7 +507,7 @@ async function syncStatus(start=false){
   const phases={idle:'',waiting:'等待 Codex 接手',writing:'正在寫回 Codex',fetching:'正在取得新對話',
    done:'同步完成',partial:'部分完成，請查看盤點',expired:r.interrupted?'同步中斷，請查看盤點':'Codex 未接手，請查看盤點',failed:'同步中斷，請查看盤點'}
   const active=['waiting','writing','fetching'].includes(r.phase)
-  syncButton.disabled=active
+  syncButton.disabled=active||r.direct
   syncButton.textContent=active?'同步中…':r.listening?'● 同步':'↻ 同步'
   const counts=['確認 '+(r.written||0),r.resolved&&'免重做 '+r.resolved,r.opened&&'開啟要求 '+r.opened,r.local&&'更新本機 '+r.local,
    r.added!=null&&'新增 '+r.added,r.updated!=null&&'更新 '+r.updated,r.remaining&&'未執行 '+r.remaining].filter(Boolean).join(' · ')
@@ -475,9 +524,10 @@ async function syncStatus(start=false){
   const settled=r.phase==='partial'&&r.review>0&&r.remaining===0&&r.missing===0&&['ready','ok','complete'].includes(r.reason)&&!errors&&!unknown
   const label=settled?'未完成項目已處理':r.manual&&r.phase==='waiting'&&!r.listening?'請在 Codex 接手 · 查看盤點':phases[r.phase]||''
   const summary=(last?'上次'+label+' · '+counts:label)+review
-  const desc=cooling?'限流等待至 '+date(until/1000)+' · '+counts:([reason,summary].filter(Boolean).join(' · '))
+  const desc=cooling?'限流等待至 '+date(until/1000)+' · '+counts:
+   r.direct?(liveAction()?'正在處理即時操作':'即時操作連線中')+review:([reason,summary].filter(Boolean).join(' · '))
   syncNote.textContent=desc
-  syncButton.title=r.listening?'Codex 已連線，按下即可寫回操作並取得新對話':'寫回待同步操作並取得新對話'
+  syncButton.title=r.direct?'即時操作連線結束後即可同步':'寫回看完與待同步操作，再取得新對話。草稿與上次失敗的操作不會送出。'
   syncNote.title=r.at?date(r.at/1000)+'　'+desc:''
   syncNote.hidden=!desc
   if(syncPhase&&syncPhase!==r.phase&&!active){await refresh(true);toast(desc)}

@@ -83,12 +83,14 @@ export function publish(key,commit=false){
  const baseline=previous.stats.refreshAt||0
  if(baseline>until*1000)throw Error('已經有較新的清單')
  const seen=new Map()
- let cursor=true,i=0,last=Infinity
+ let cursor=true,i=0,last=Infinity,previousCursor
+ const routePages=[]
  const files=new Set(['latest','requested.json','projects.json','sections.json'])
  while(cursor&&last>end){
   const name='latest-'+i+'.json',page=staged(name)
   files.add(name);i++
   if(!Array.isArray(page.threads)||(!page.threads.length&&page.nextCursor))throw Error('來源清單不完整')
+  if(typeof cursor==='string')routePages.push({cursor,previous:previousCursor,ids:page.threads.map(t=>t.id)})
   for(const t of page.threads){
    if(!Number.isFinite(t.updatedAt)||!Number.isFinite(t.createdAt)||t.updatedAt>last)throw Error('清單時間異常')
    last=t.updatedAt
@@ -96,7 +98,8 @@ export function publish(key,commit=false){
    if(!uuid(t.id)||seen.has(t.id))throw Error('來源 ID 重複或格式錯誤')
    seen.set(t.id,t)
   }
-  cursor=!!page.nextCursor
+  previousCursor=typeof cursor==='string'?cursor:undefined
+  cursor=page.nextCursor
  }
  const active=[...seen.values()].filter(t=>t.createdAt>end&&!fixed.has(t.id)&&!t.projectId&&!done.has(t.id))
  const eligible=active.map(t=>t.id)
@@ -139,11 +142,13 @@ export function publish(key,commit=false){
  guard()
  for(const {name,dest} of ready)fs.linkSync(stage(name),dest)
  const output=stage('refresh.tmp')
- fs.writeFileSync(output,JSON.stringify({version:2,at:Math.floor(until*1000),sections,projects,threads}),{flag:'wx'})
+ const activeSet=new Set(ids)
+ for(const page of routePages)page.ids=page.ids.filter(id=>activeSet.has(id))
+ fs.writeFileSync(output,JSON.stringify({version:2,at:Math.floor(until*1000),sections,projects,threads,routePages}),{flag:'wx'})
  guard()
  fs.renameSync(output,file('refresh.json'))
  const activeIds=new Set(catalog().rows.filter(t=>t.live).map(t=>t.id))
- if(!isDeepStrictEqual(activeIds,new Set(ids)))throw Error('新增清單回讀失敗')
+ if(!isDeepStrictEqual(activeIds,activeSet))throw Error('新增清單回讀失敗')
  counts.reconciled=reconcileProjects([...seen.values()],Math.floor(until*1000))
  for(const name of files)if(name!=='latest')fs.unlinkSync(stage(name))
  guard()

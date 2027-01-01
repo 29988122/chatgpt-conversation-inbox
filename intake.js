@@ -35,7 +35,7 @@ async ({call,shell,sleep,mode})=>{
    cursor=result.nextCursor
    if(cursor&&cursors.has(cursor))throw Error('游標重複')
    cursors.add(cursor)
-   await stage('latest-'+page+'.json',{threads,nextCursor:!!cursor})
+   await stage('latest-'+page+'.json',{threads,nextCursor:cursor||null})
    page++
   }while(cursor&&last>=start)
   const result=await cli('index-commit',{key,page})

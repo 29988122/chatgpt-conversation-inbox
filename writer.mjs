@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
 import {root,read,catalog,start} from './candidates.mjs'
+import {ticket,pendingTicket,queued,closeTicket,saveTicket,lifetimeMs} from './direct-state.mjs'
 import {withQueue,queueInfo} from './store.mjs'
 
 const file=f=>path.join(root,f)
@@ -54,22 +55,39 @@ function cooldown(hint){
 // Only our own versioned, expired lease can be recovered. Never guess that an
 // in-flight mutation failed. No job interrupted by a crash is auto-replayed.
 export function recoverExpired(){
- return withQueue(({run})=>{
-  if(!exists('bridge')||now()-fs.statSync(lease).mtimeMs<leaseMs)return false
+ return withQueue(({get,run})=>{
+  if(!exists('bridge')){
+   // A process can die between unlink and COMMIT. A missing owner has
+   // no authority to send again. Limit recovery to its own ticket.
+   const s=ticket({get})
+   if(s?.phase!=='writing')return false
+   const scope="status='running' AND json_extract(before,'$.direct')=?"
+   run("UPDATE jobs SET status='error',note='檢查時中斷，未送出' WHERE "+scope+" AND note=?",s.id,checking)
+   run("UPDATE jobs SET status='unknown',note='執行中斷，請查看原對話，勿重送' WHERE "+scope,s.id)
+   closeTicket({get,run},s.id,'桌面中斷，這筆尚未送出')
+   return true
+  }
+  if(now()-fs.statSync(lease).mtimeMs<leaseMs)return false
   let prior
   try{prior=read('bridge')}catch{return false}
   if(prior.version!==1||!validKey(prior.owner))return false
   run("UPDATE jobs SET status='error',note='檢查時中斷，未送出' WHERE status='running' AND note=?",checking)
   run("UPDATE jobs SET status='unknown',note='執行中斷，無法確認是否生效，請勿重送' WHERE status='running'")
+  if(prior.direct)closeTicket({get,run},prior.direct,'桌面中斷，這筆尚未送出')
   fs.unlinkSync(lease)
   return true
  })
 }
 
-function acquire({limit=Number.MAX_SAFE_INTEGER,requestId,doneOnly=false,interactive=false}){
+function acquire({limit=Number.MAX_SAFE_INTEGER,requestId,direct,doneOnly=false,interactive=false}){
  if(!Number.isSafeInteger(limit)||limit<0)throw Error('無效的同步範圍')
  recoverExpired()
- return withQueue(()=>{
+ return withQueue(sql=>{
+  const batch=pendingTicket(sql)
+  if(direct!==undefined){
+   if(!validKey(direct)||batch?.id!==direct||batch.phase!=='waiting'||requestId!==undefined||interactive||doneOnly)
+    return {stop:'expired'}
+  }else if(batch)return {stop:'busy'}
   const blocked=blockedReason()
   if(blocked)return blocked
   if(exists('bridge')||queueInfo().running)return {stop:'busy'}
@@ -79,16 +97,18 @@ function acquire({limit=Number.MAX_SAFE_INTEGER,requestId,doneOnly=false,interac
    if(!active||!validKey(requestId)||web.id!==requestId||web.phase!=='writing'||web.limit!==limit||interactive||doneOnly)return {stop:'expired'}
   }else if(active)return {stop:'busy'}
   const owner=randomUUID()
-  fs.writeFileSync(lease,JSON.stringify({owner,version:1,limit,doneOnly,interactive,requestId}),{flag:'wx',mode:0o600})
+  fs.writeFileSync(lease,JSON.stringify({owner,version:1,limit,doneOnly,interactive,requestId,direct}),{flag:'wx',mode:0o600})
   const stop=blockedReason()
   if(stop){fs.unlinkSync(lease);return stop}
+  if(direct)saveTicket(sql,{...batch,phase:'writing'})
   return {owner,start}
  })
 }
 
-function claim({get,run},{limit,doneOnly}){
+function claim({get,run},{limit,doneOnly,direct}){
  if(queueInfo().running)throw Error('尚有操作未結束')
- const job=get("SELECT * FROM jobs WHERE status='queued' AND seq<=? AND (?=0 OR action='done') ORDER BY seq LIMIT 1",limit,Number(doneOnly))
+ const job=get(`SELECT * FROM jobs WHERE status='queued' AND seq<=? AND (?=0 OR action='done')
+  AND json_extract(before,'$.direct') IS ? ORDER BY seq LIMIT 1`,limit,Number(doneOnly),direct??null)
  if(!job)return null
  const data=catalog()
  const row=data.rows.find(t=>t.id===job.id)
@@ -96,7 +116,7 @@ function claim({get,run},{limit,doneOnly}){
  const cached=card&&JSON.parse(card.meta)
  const known=!!cached&&cached.id===job.id&&cached.kind==='chatgpt'
  run("UPDATE jobs SET status='running',note=? WHERE seq=?",checking,job.seq)
- return {...job,known,present:!!row,restorePin:!!job.undo&&JSON.parse(get('SELECT before FROM jobs WHERE seq=?',job.undo).before).state==='later',
+ return {...job,known,present:!!row,route:data.routes.get(job.id),restorePin:!!job.undo&&JSON.parse(get('SELECT before FROM jobs WHERE seq=?',job.undo).before).state==='later',
   section:data.sections.find(s=>s.name==='已看完2')?.sectionId}
 }
 
@@ -115,7 +135,8 @@ function receipt({get,run},{seq,status,note,until,resolution},manual=false){
  const state=resolution==='in_project'&&j.action==='done'&&status==='resolved'?'project':{
   done:'done',pin:'later',unpin:'inbox',project:'project',
   unproject:JSON.parse(get('SELECT before FROM jobs WHERE seq=?',j.undo||0)?.before||'{}').state,
-  reply:'waiting',check:'inbox'
+  reply:JSON.parse(j.before).state==='later'?'later':'waiting',
+  check:JSON.parse(j.before).state==='later'?'later':'inbox'
  }[j.action]
  if(state)run('UPDATE cards SET state=? WHERE id=?',state,j.id)
  if(j.action==='rename')run('UPDATE cards SET title=? WHERE id=?',j.value,j.id)
@@ -137,6 +158,12 @@ export function writer(input){
   if(session.owner!==owner||session.version!==1)throw Error('非本次寫入者')
   if(op==='release'){
    if(queueInfo().running)throw Error('操作尚未結束')
+   if(session.direct){
+    // An explicit follow-up click racing the last empty poll must be
+    // accepted by this owner or obtain a fresh ticket, never fall in a gap.
+    if(input.ifEmpty&&queued(sql,session.direct))return {more:true}
+    closeTicket(sql,session.direct,'本批已停止，這筆尚未送出，請重新確認')
+   }
    if(session.requestId){
     const web=webStatus()
     if(web.id===session.requestId&&web.phase==='writing')saveWebStatus({...web,at:now()})
@@ -147,19 +174,26 @@ export function writer(input){
   if(now()-fs.statSync(lease).mtimeMs>=leaseMs)throw Error('寫入權已失效')
   const time=new Date()
   fs.utimesSync(lease,time,time)
-  if(op==='ack')return receipt(sql,input)
+  if(op==='ack'){
+   if(session.direct&&input.status==='queued')throw Error('即時操作不得延後重送')
+   return receipt(sql,input)
+  }
   const stop=blockedReason()
   if(stop)return stop
   if(session.requestId){
    const web=webStatus()
    if(web.id!==session.requestId||web.phase!=='writing')return {stop:'expired'}
   }
+  if(session.direct&&pendingTicket(sql)?.id!==session.direct)return {stop:'expired'}
   if(op==='claim')return claim(sql,session)
   if(op==='guard'){
-   const j=sql.get("SELECT action,note,at FROM jobs WHERE seq=? AND status='running'",seq)
+   const j=sql.get("SELECT id,action,note,at,value FROM jobs WHERE seq=? AND status='running'",seq)
    if(!j||seq>session.limit)throw Error('操作已失效')
    if(input.send){
-    if(j.action==='reply'&&(now()-j.at>=90000||now()<j.at))return {stop:'expired_reply'}
+    if(j.action==='reply'&&(now()-j.at>=lifetimeMs||now()<j.at))return {stop:'expired_reply'}
+    if(session.direct&&(now()-j.at>=lifetimeMs||now()<j.at))return {stop:'expired_action'}
+    if(session.direct&&j.action==='reply'&&sql.get('SELECT draft FROM cards WHERE id=?',j.id)?.draft!==j.value)
+     return {stop:'changed_draft'}
     if(j.note!==checking)throw Error('操作已開始')
     sql.run('UPDATE jobs SET note=? WHERE seq=?',sending,seq)
    }
